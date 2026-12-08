@@ -3666,8 +3666,8 @@ dependencies = [
 
 [[package]]
 name = "naga"
-version = "30.0.0"
-source = "git+https://github.com/gfx-rs/wgpu?rev=cddb2f5d80dc0009b2ef6767635140cacf90a007#cddb2f5d80dc0009b2ef6767635140cacf90a007"
+version = "31.0.0"
+source = "git+https://github.com/AlpaGit/wgpu.git?rev=b46016ccedbcce49dbbf51850471427cf4769dff#b46016ccedbcce49dbbf51850471427cf4769dff"
 dependencies = [
  "arrayvec",
  "bit-set",
@@ -3691,13 +3691,13 @@ dependencies = [
 
 [[package]]
 name = "naga-types"
-version = "30.0.0"
-source = "git+https://github.com/gfx-rs/wgpu?rev=cddb2f5d80dc0009b2ef6767635140cacf90a007#cddb2f5d80dc0009b2ef6767635140cacf90a007"
+version = "31.0.0"
+source = "git+https://github.com/AlpaGit/wgpu.git?rev=b46016ccedbcce49dbbf51850471427cf4769dff#b46016ccedbcce49dbbf51850471427cf4769dff"
 dependencies = [
+ "bytemuck",
  "hashbrown 0.17.1",
  "indexmap",
  "rustc-hash 1.1.0",
- "thiserror 2.0.17",
 ]
 
 [[package]]
@@ -7277,13 +7277,15 @@ checksum = "a751b3277700db47d3e574514de2eced5e54dc8a5436a3bf7a0b248b2cee16f3"
 
 [[package]]
 name = "wgpu"
-version = "30.0.0"
+version = "31.0.0"
+source = "git+https://github.com/AlpaGit/wgpu.git?rev=b46016ccedbcce49dbbf51850471427cf4769dff#b46016ccedbcce49dbbf51850471427cf4769dff"
 dependencies = [
  "arrayvec",
  "bitflags 2.13.1",
  "bytemuck",
  "cfg-if",
  "cfg_aliases",
+ "concurrent-queue",
  "document-features",
  "hashbrown 0.17.1",
  "js-sys",
@@ -7304,8 +7306,8 @@ dependencies = [
 
 [[package]]
 name = "wgpu-core"
-version = "30.0.0"
-source = "git+https://github.com/gfx-rs/wgpu?rev=cddb2f5d80dc0009b2ef6767635140cacf90a007#cddb2f5d80dc0009b2ef6767635140cacf90a007"
+version = "31.0.0"
+source = "git+https://github.com/AlpaGit/wgpu.git?rev=b46016ccedbcce49dbbf51850471427cf4769dff#b46016ccedbcce49dbbf51850471427cf4769dff"
 dependencies = [
  "arrayvec",
  "bit-set",
@@ -7339,47 +7341,48 @@ dependencies = [
 
 [[package]]
 name = "wgpu-core-deps-apple"
-version = "30.0.0"
-source = "git+https://github.com/gfx-rs/wgpu?rev=cddb2f5d80dc0009b2ef6767635140cacf90a007#cddb2f5d80dc0009b2ef6767635140cacf90a007"
+version = "31.0.0"
+source = "git+https://github.com/AlpaGit/wgpu.git?rev=b46016ccedbcce49dbbf51850471427cf4769dff#b46016ccedbcce49dbbf51850471427cf4769dff"
 dependencies = [
  "wgpu-hal",
 ]
 
 [[package]]
 name = "wgpu-core-deps-emscripten"
-version = "30.0.0"
-source = "git+https://github.com/gfx-rs/wgpu?rev=cddb2f5d80dc0009b2ef6767635140cacf90a007#cddb2f5d80dc0009b2ef6767635140cacf90a007"
+version = "31.0.0"
+source = "git+https://github.com/AlpaGit/wgpu.git?rev=b46016ccedbcce49dbbf51850471427cf4769dff#b46016ccedbcce49dbbf51850471427cf4769dff"
 dependencies = [
  "wgpu-hal",
 ]
 
 [[package]]
 name = "wgpu-core-deps-linux-android-bsd"
-version = "30.0.0"
-source = "git+https://github.com/gfx-rs/wgpu?rev=cddb2f5d80dc0009b2ef6767635140cacf90a007#cddb2f5d80dc0009b2ef6767635140cacf90a007"
+version = "31.0.0"
+source = "git+https://github.com/AlpaGit/wgpu.git?rev=b46016ccedbcce49dbbf51850471427cf4769dff#b46016ccedbcce49dbbf51850471427cf4769dff"
 dependencies = [
  "wgpu-hal",
 ]
 
 [[package]]
 name = "wgpu-core-deps-wasm"
-version = "30.0.0"
-source = "git+https://github.com/gfx-rs/wgpu?rev=cddb2f5d80dc0009b2ef6767635140cacf90a007#cddb2f5d80dc0009b2ef6767635140cacf90a007"
+version = "31.0.0"
+source = "git+https://github.com/AlpaGit/wgpu.git?rev=b46016ccedbcce49dbbf51850471427cf4769dff#b46016ccedbcce49dbbf51850471427cf4769dff"
 dependencies = [
  "wgpu-hal",
 ]
 
 [[package]]
 name = "wgpu-core-deps-windows"
-version = "30.0.0"
-source = "git+https://github.com/gfx-rs/wgpu?rev=cddb2f5d80dc0009b2ef6767635140cacf90a007#cddb2f5d80dc0009b2ef6767635140cacf90a007"
+version = "31.0.0"
+source = "git+https://github.com/AlpaGit/wgpu.git?rev=b46016ccedbcce49dbbf51850471427cf4769dff#b46016ccedbcce49dbbf51850471427cf4769dff"
 dependencies = [
  "wgpu-hal",
 ]
 
 [[package]]
 name = "wgpu-hal"
-version = "30.0.0"
+version = "31.0.0"
+source = "git+https://github.com/AlpaGit/wgpu.git?rev=b46016ccedbcce49dbbf51850471427cf4769dff#b46016ccedbcce49dbbf51850471427cf4769dff"
 dependencies = [
  "android_system_properties",
  "arrayvec",
@@ -7414,6 +7417,7 @@ dependencies = [
  "raw-window-handle",
  "raw-window-metal",
  "renderdoc-sys",
+ "scopeguard",
  "smallvec",
  "static_assertions",
  "thiserror 2.0.17",
@@ -7430,8 +7434,8 @@ dependencies = [
 
 [[package]]
 name = "wgpu-naga-bridge"
-version = "30.0.0"
-source = "git+https://github.com/gfx-rs/wgpu?rev=cddb2f5d80dc0009b2ef6767635140cacf90a007#cddb2f5d80dc0009b2ef6767635140cacf90a007"
+version = "31.0.0"
+source = "git+https://github.com/AlpaGit/wgpu.git?rev=b46016ccedbcce49dbbf51850471427cf4769dff#b46016ccedbcce49dbbf51850471427cf4769dff"
 dependencies = [
  "naga",
  "wgpu-types",
@@ -7439,8 +7443,8 @@ dependencies = [
 
 [[package]]
 name = "wgpu-sync"
-version = "30.0.0"
-source = "git+https://github.com/gfx-rs/wgpu?rev=cddb2f5d80dc0009b2ef6767635140cacf90a007#cddb2f5d80dc0009b2ef6767635140cacf90a007"
+version = "31.0.0"
+source = "git+https://github.com/AlpaGit/wgpu.git?rev=b46016ccedbcce49dbbf51850471427cf4769dff#b46016ccedbcce49dbbf51850471427cf4769dff"
 dependencies = [
  "cfg-if",
  "lock_api",
@@ -7452,8 +7456,8 @@ dependencies = [
 
 [[package]]
 name = "wgpu-types"
-version = "30.0.0"
-source = "git+https://github.com/gfx-rs/wgpu?rev=cddb2f5d80dc0009b2ef6767635140cacf90a007#cddb2f5d80dc0009b2ef6767635140cacf90a007"
+version = "31.0.0"
+source = "git+https://github.com/AlpaGit/wgpu.git?rev=b46016ccedbcce49dbbf51850471427cf4769dff#b46016ccedbcce49dbbf51850471427cf4769dff"
 dependencies = [
  "bitflags 2.13.1",
  "bytemuck",

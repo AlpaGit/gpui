@@ -762,10 +762,8 @@ web-sys = "0.3"
 web-time = "1.1.0"
 webpki-roots = "1.0.10"
 webrtc-sys = "0.3.23"
-# 30.0.1 lacks the Vulkan surface-drop fix (wgpu#10230) and WebGL resize fix (wgpu#10348).
-wgpu = { git = "https://github.com/gfx-rs/wgpu", rev = "cddb2f5d80dc0009b2ef6767635140cacf90a007", default-features = false }
-# BUBBLE: même révision que wgpu, partagée par les tests de shaders de `gpui_wgpu`.
-naga = { git = "https://github.com/gfx-rs/wgpu", rev = "cddb2f5d80dc0009b2ef6767635140cacf90a007" }
+wgpu = { git = "https://github.com/AlpaGit/wgpu.git", rev = "b46016ccedbcce49dbbf51850471427cf4769dff", default-features = false }
+naga = { git = "https://github.com/AlpaGit/wgpu.git", rev = "b46016ccedbcce49dbbf51850471427cf4769dff" }
 which = "8"
 windows-core = "0.62"
 windows-registry = "0.6.0"
@@ -803,10 +801,6 @@ windows-capture = { git = "https://github.com/zed-industries/windows-capture.git
 calloop = { git = "https://github.com/zed-industries/calloop", rev = "3759371fee14c40066d64777e2a36b6ffcc22590" }
 khronos-egl = { git = "https://github.com/zed-industries/khronos-egl", rev = "42214b36347b108fd9630ca6254b96dde59e04fe" }
 taffy = { path = "third_party/taffy" }
-
-[patch."https://github.com/gfx-rs/wgpu"]
-wgpu = { path = "third_party/wgpu" }
-wgpu-hal = { path = "third_party/wgpu-hal" }
 
 [profile.dev]
 split-debuginfo = "unpacked"
