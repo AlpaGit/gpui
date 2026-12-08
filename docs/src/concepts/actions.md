@@ -1,22 +1,32 @@
 ---
 title: Actions and Key Bindings
-description: Bind keys to typed actions, handle them in the focused view, and dispatch them from code.
+description: Understand actions, bind keys to them, and control how GPUI routes them to handlers.
 ---
 
 # Actions and Key Bindings
 
-Bind a shortcut to a typed action, then handle that action in the focused part
-of the window. The [input example][input] binds `Backspace` to an action that
-edits the text in `TextInput`.
+An action is a named command, such as `editor::Save` or `text_input::Backspace`,
+represented by a Rust type. Actions separate _what the user asked for_ from
+_how they asked_ and _who handles it_:
 
-From the repository root, run:
+- A **key binding** maps a keystroke to an action. The same action can also
+  come from a menu, a command palette, or your own code.
+- A **handler** on an element decides what the action does. Handlers on
+  different elements can respond to the same action differently.
+- **Focus** decides which handlers are eligible. GPUI routes an action along the
+  [focus path](./focus.md#focus-path), so Backspace edits the text field you're
+  typing in, not every text field in the window.
+
+Because actions have names, bindings can also be loaded from JSON keymaps
+without changing your Rust code. Read [Focus](./focus.md) first if you haven't;
+this chapter builds on it.
+
+The [input example][input] binds Backspace and other editing keys to actions
+that `TextInput` handles. From the repository root, run:
 
 ```sh
 cargo run --manifest-path crates/gpui/Cargo.toml --example input
 ```
-
-Type into the input and press Backspace to delete the previous character, or
-select text first to delete the selection.
 
 ## Define actions {#define-actions}
 
@@ -24,74 +34,125 @@ select text first to delete the selection.
 {{#include ../../../crates/gpui/examples/input.rs:19:37}}
 ```
 
-Use `actions!` for actions without data. Here it generates the unit struct
-`Backspace` and registers it as `text_input::Backspace`. Use the `Action` derive
-when the handler needs data. The derive requires `Clone` and `PartialEq`. For
-actions with fields, it also requires `serde::Deserialize` and
-`schemars::JsonSchema` unless you add `#[action(no_json)]`. You can still bind an
-action marked `no_json` to keys in Rust, but you can't supply its data from JSON.
+`actions!` declares actions that carry no data. For each name, it generates a
+unit struct, such as `Backspace`, and registers it under the namespace you pass,
+here `text_input::Backspace`. The namespace keeps actions with the same name in
+different parts of your app distinct.
 
-## Handle actions in a view {#handle-actions}
+`actions!` only creates unit structs. For an action that carries data, define
+the struct yourself and derive `Action`:
+
+```rust
+#[derive(Clone, PartialEq, serde::Deserialize, schemars::JsonSchema, Action)]
+#[action(namespace = editor)]
+pub struct SelectNext {
+    pub replace_newest: bool,
+}
+```
+
+The derive requires `Clone` and `PartialEq`. An action with fields also needs
+`serde::Deserialize` and `schemars::JsonSchema`, so a JSON keymap can supply its
+data, such as `["editor::SelectNext", { "replace_newest": true }]`. If the
+action only makes sense from Rust, add `#[action(no_json)]` to drop those
+requirements; you can still bind it with `KeyBinding::new`.
+
+## Handle actions {#handle-actions}
 
 ```rust
 {{#include ../../../crates/gpui/examples/input.rs:639:675}}
 ```
 
 Register a handler on an element with `.on_action(...)`. The type of the
-closure's action parameter determines which action it handles. Wrap the handler
-in `cx.listener(...)` to give it mutable access to the view and its
-`Context<T>`. `Self::backspace` receives `&Backspace`, so GPUI calls it for that
-action.
+closure's action parameter determines which action it handles: `Self::backspace`
+takes `&Backspace`, so it runs for `text_input::Backspace`. Wrap the handler in
+`cx.listener(...)` to give it mutable access to the view and its `Context<T>`.
 
-## Set a key context {#key-contexts}
+A handler only receives keyboard-triggered actions while its element is on the
+focus path. That's why the same element also calls `.track_focus(...)`: once
+the text input is focused, its handlers are eligible.
 
-The input example sets `.key_context("TextInput")`, but its bindings don't
-require that context. The [testing example][testing] uses
-`.key_context("Counter")` and binds its arrow keys with `Some("Counter")`, so
-they match only when `Counter` is on the path from the window root to the
-focused element. Setting a key context doesn't set focus or register a handler.
+To handle an action no matter what is focused, register it on `App` with
+`cx.on_action(...)`. These global handlers run only if no element on the focus
+path handled the action, which makes them a good fit for app-wide commands such
+as Quit.
 
-## Bind keys and set initial focus {#bind-keys}
+## Bind keys {#bind-keys}
 
 ```rust
 {{#include ../../../crates/gpui/examples/input.rs:757:771}}
 ```
 
 Call `cx.bind_keys(...)` on `App` to add bindings. Each `KeyBinding::new(...)`
-takes a keystroke or space-separated sequence, an action value, and an
-optional context predicate. Use `None` when a binding should not require a key
-context, as the input example does. The dispatched action still needs a
-handler.
+takes:
 
-To give the view initial focus, create a `FocusHandle`, attach it to the
-element with `.track_focus(...)`, and focus it. The input example calls
-`window.focus(&view.text_input.focus_handle(cx), cx)` after opening the window.
-If a shortcut doesn't fire, check that the path to the focused element matches
-the binding and includes the handler.
+1. A keystroke such as `"cmd-a"`, or a space-separated sequence such as
+   `"cmd-k cmd-s"`.
+2. The action value to dispatch.
+3. An optional key context predicate. `None` means the binding applies wherever
+   focus is.
+
+A binding only produces an action. If no element on the focus path handles that
+action and there's no global handler, pressing the key does nothing.
+
+### Key contexts {#key-contexts}
+
+A key context limits a binding to part of your UI. Set it on an element with
+`.key_context("Counter")`, then bind with `Some("Counter")`. The binding
+matches only while an element with that context is on the focus path. The
+[testing example][testing] uses this for its arrow keys.
+
+Key contexts let the same keystroke mean different things in different places:
+Enter can submit in a form and insert a newline in an editor. Setting a key
+context doesn't focus the element or register a handler.
 
 ## Understand dispatch order {#dispatch-order}
 
-When more than one binding matches, GPUI tries the deepest match first. At the
-same depth, a later binding takes priority. A binding with no context predicate
-is eligible at the deepest level. If an action doesn't consume the event, GPUI
-can try the next matching binding.
+### Which binding wins {#binding-precedence}
 
-When the input starts a multi-key sequence, GPUI can hold the keystrokes
-while it waits for the rest.
+When several bindings match a keystroke, GPUI prefers the one whose key context
+is deepest on the focus path. A binding without a context counts as matching at
+the deepest level. Among bindings at the same depth, the one added later wins,
+which is how user keymaps override defaults.
 
-Use `.capture_action(...)` to handle an action during capture, from the window
-root toward the focused element. The action then bubbles back toward the root
-through `.on_action(...)` handlers. A bubble handler stops propagation by
-default. Call `cx.propagate()` in the handler to let dispatch continue.
+GPUI dispatches the winning binding's action. If no handler handles it, GPUI
+tries the next matching binding. When a keystroke could be the start of a
+longer sequence, GPUI waits briefly for the next keystroke before deciding.
+
+### Capture and bubble {#capture-and-bubble}
+
+GPUI delivers an action in two phases along the focus path:
+
+1. **Capture**, from the window root down to the focused element. Register
+   these handlers with `.capture_action(...)`. Use capture when a parent needs
+   to see or intercept an action before its children.
+2. **Bubble**, from the focused element back up to the root. Register these
+   handlers with `.on_action(...)`. Most handlers use this phase, so the most
+   specific element gets the first chance to respond.
+
+The two phases have opposite defaults:
+
+| Phase   | Register with     | After the handler runs | To change it                 |
+| ------- | ----------------- | ---------------------- | ---------------------------- |
+| Capture | `.capture_action` | Dispatch continues     | Call `cx.stop_propagation()` |
+| Bubble  | `.on_action`      | Dispatch stops         | Call `cx.propagate()`        |
+
+A capture handler usually observes without claiming the action. A bubble
+handler usually _is_ the handler, so the action stops there unless it calls
+`cx.propagate()`. Global handlers registered with `cx.on_action` run after the
+bubble phase reaches the root.
 
 ## Dispatch an action from code {#dispatch-from-code}
 
-To dispatch to the element that has focus when you make the call, queue the
-action with `window.dispatch_action(Backspace.boxed_clone(), cx)`. To dispatch
-immediately to a specific rendered element without changing focus, use
-`FocusHandle::dispatch_action`. For example, the [window test](./testing.md#simulate-input)
-dispatches `Increment` to the counter's focus handle. Neither method looks up
-a key binding or requires a matching key context.
+To dispatch an action as if the user had pressed a key, call
+`window.dispatch_action(Backspace.boxed_clone(), cx)`. GPUI records which element
+is focused when you call it, then dispatches the action from that element once
+the current update finishes. To send it to a specific
+element instead, call `handle.dispatch_action(&action, window, cx)` on that
+element's `FocusHandle`. This starts dispatch from that element without moving
+focus. The [window test](./testing.md#simulate-input) uses it to send
+`Increment` to the counter.
+
+Neither method looks up a key binding, so key contexts don't apply.
 
 [input]: https://github.com/zed-industries/gpui/blob/main/crates/gpui/examples/input.rs
 [testing]: https://github.com/zed-industries/gpui/blob/main/crates/gpui/examples/testing.rs

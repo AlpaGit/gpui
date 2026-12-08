@@ -14,6 +14,7 @@
 - [Entities and Data Flow](./concepts/entities.md)
 - [Contexts](./concepts/contexts.md)
 - [Views and Elements](./concepts/views-elements.md)
+- [Focus](./concepts/focus.md)
 - [Actions and Key Bindings](./concepts/actions.md)
 - [Async and Background Work](./concepts/async.md)
 - [Testing](./concepts/testing.md)

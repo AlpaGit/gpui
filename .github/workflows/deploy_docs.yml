@@ -13,7 +13,8 @@ concurrency:
 
 jobs:
   deploy:
-    if: github.repository == 'zed-industries/gpui'
+    # Skip until the Cloudflare Pages project is configured.
+    if: github.repository == 'zed-industries/gpui' && vars.CLOUDFLARE_PAGES_PROJECT != ''
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

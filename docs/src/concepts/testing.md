@@ -113,5 +113,45 @@ SEED=7 ITERATIONS=1 cargo test --manifest-path crates/gpui/Cargo.toml \
 In PowerShell, set the variables with `$env:SEED = "7"` and
 `$env:ITERATIONS = "1"` before running the Cargo command.
 
+## Test properties with generated inputs {#property-tests}
+
+A property test checks a claim of the form "for any input X, Y holds." Use
+`#[gpui::property_test]` instead of `#[gpui::test]`: GPUI generates the
+function's arguments with [proptest][proptest] and runs the test body many
+times with different values. It's available with the `test-support` feature,
+like `#[gpui::test]`.
+
+```rust
+#[gpui::property_test]
+fn take_respects_limit(#[strategy = 0..10usize] max: usize, text: String) {
+    let truncated: String = text.chars().take(max).collect();
+    assert!(truncated.chars().count() <= max);
+}
+```
+
+Each argument uses its type's `Arbitrary` implementation, or the strategy you
+give it with `#[strategy = ...]`. Arguments of type `&TestAppContext`,
+`&mut TestAppContext`, and `BackgroundExecutor` work as they do with
+`#[gpui::test]`, so a property test can drive entities and windows too.
+
+Compared with taking a `StdRng`, a property test has two advantages:
+
+- **Shrinking.** When a case fails, proptest searches for the simplest input
+  that still fails and reports that one.
+- **Clearer tests.** The inputs are declared in the signature instead of
+  generated inside the body.
+
+`#[gpui::property_test]` rejects `StdRng` arguments, because random choices made
+inside the body can't be shrunk. Use a property test when you can generate all
+inputs up front. When the test must make random decisions based on state it has
+built so far, use `#[gpui::test]` with a `StdRng` instead.
+
+GPUI seeds proptest from `SEED`, which defaults to `0`, and draws the task
+scheduler's seed from the same source. Runs are reproducible: rerun with the
+same `SEED` to get the same inputs and task order, or change it to explore
+different ones. Pass other proptest options, such as
+`config = ProptestConfig::with_cases(500)`, as arguments to the attribute.
+
 [test-macro]: https://docs.rs/gpui/latest/gpui/attr.test.html
 [testing-example]: https://github.com/zed-industries/gpui/blob/main/crates/gpui/examples/testing.rs
+[proptest]: https://proptest-rs.github.io/proptest/intro.html

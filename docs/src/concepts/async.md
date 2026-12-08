@@ -29,6 +29,11 @@ Use `cx.spawn(...)` to run a task on the same foreground thread GPUI uses to
 render and access entities. Other work can proceed when the task suspends at
 an `.await`. Synchronous computation and blocking I/O still block that thread.
 
+Unlike a plain Rust future, a GPUI task starts running as soon as you spawn it.
+You don't need to `.await` or poll the returned `Task` to make progress; await
+it only when you want its result. What you do with the `Task` decides how long
+the work may run, as [Keep tasks alive or cancel them](#task-lifetime) explains.
+
 When you spawn from `Context<T>`, your closure receives `this: WeakEntity<T>`
 and `cx: &mut AsyncApp`. The weak handle doesn't keep the entity alive. Keep
 `AsyncApp` across `.await` points instead of borrowing `App` or `Context<T>`.
@@ -52,8 +57,11 @@ The weak update returns an error if the entity no longer exists.
 
 ## Keep tasks alive or cancel them {#task-lifetime}
 
-The spawn methods return a `Task<T>`, a future that yields the result. Dropping
-the task cancels unfinished work. Choose how long to keep it alive:
+The spawn methods return a `Task<T>`, a handle to work the executor is already
+running. Awaiting it yields the result. Dropping it cancels the work, but
+cancellation only takes effect at an `.await` point: code already running
+continues until the task next yields, and then the task is never resumed.
+Choose how long to keep it alive:
 
 - Await the task when the caller needs to know it finished or needs its
   result. The async test awaits `load(cx)` before checking the count.
@@ -65,8 +73,9 @@ the task cancels unfinished work. Choose how long to keep it alive:
   `.detach_and_log_err(cx)` if logging failures is enough. To show a failure in
   the UI, handle the error and update the view instead.
 
-> **Note:** Cancellation does not interrupt synchronous code already running
-> in a background future, or undo side effects it has already performed.
+> **Note:** Because cancellation waits for an `.await`, a long synchronous
+> computation in a background task runs to completion even after you drop the
+> task. Cancellation also doesn't undo side effects the task already performed.
 
 ## Wait with a timer {#timers}
 

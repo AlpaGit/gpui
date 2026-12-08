@@ -20,6 +20,7 @@ and GPUI lays it out and paints it.
 | Store state and share it between parts of your app | [Entities and Data Flow](./entities.md)   |
 | Understand `App`, `Context<T>`, and `Window`       | [Contexts](./contexts.md)                 |
 | Draw UI and lay it out                             | [Views and Elements](./views-elements.md) |
+| Control which element receives keyboard input      | [Focus](./focus.md)                       |
 | Handle keyboard shortcuts                          | [Actions and Key Bindings](./actions.md)  |
 | Run work off the foreground thread                 | [Async and Background Work](./async.md)   |
 | Test a view with simulated input                   | [Testing](./testing.md)                   |
