@@ -1,8 +1,8 @@
 [package]
 name = "gpui_platform_ios"
-version = "0.1.0"
+version = "0.3.0"
 edition.workspace = true
-publish.workspace = true
+publish = true
 license = "Apache-2.0"
 description = "The iOS platform backend for GPUI"
 repository.workspace = true
@@ -31,7 +31,7 @@ runtime_shaders = ["gpui_platform_apple/runtime_shaders"]
 
 
 [target.'cfg(target_os = "ios")'.dev-dependencies]
-gpui_platform.workspace = true
+gpui_platform = { path = "../../crates/gpui_platform", default-features = false , package = "gpui_platform" }
 objc2-ui-kit = { workspace = true, features = ["UIConversationContext"] }
 slotmap.workspace = true
 
