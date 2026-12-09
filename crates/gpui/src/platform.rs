@@ -3596,11 +3596,14 @@ pub(crate) const MAX_DECODED_IMAGE_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB
 /// Limit for one frame of a GIF or animated WebP. Lower because every frame is kept in memory.
 pub(crate) const MAX_DECODED_ANIMATION_FRAME_BYTES: u64 = 128 * 1024 * 1024; // 128 MiB
 
+fn rgba_bytes(width: u32, height: u32) -> u64 {
+    (u64::from(width) * u64::from(height)).saturating_mul(4)
+}
+
 fn check_decoded_size(decoder: &impl image::ImageDecoder, max_decoded_bytes: u64) -> Result<()> {
     // `image` only enforces its own limit in `ImageReader::decode`, which we don't use.
     let (width, height) = decoder.dimensions();
-    let rgba_bytes = (u64::from(width) * u64::from(height)).saturating_mul(4);
-    let required_bytes = decoder.total_bytes().max(rgba_bytes);
+    let required_bytes = decoder.total_bytes().max(rgba_bytes(width, height));
     if required_bytes > max_decoded_bytes {
         anyhow::bail!(
             "image of {width}x{height} pixels needs {required_bytes} bytes to decode, \
@@ -3657,6 +3660,10 @@ fn decode_animated_frames<'a>(
                 }
                 frames.push(frame);
             }
+            // Fail the whole image instead of showing an animation with frames missing.
+            Err(image::ImageError::Limits(error)) => {
+                anyhow::bail!("{format_name} frame exceeds the limit: {error}");
+            }
             Err(err) => {
                 log::debug!("Skipping {format_name} frame due to decode error: {err}");
             }
@@ -3671,7 +3678,19 @@ fn decode_animated_frames<'a>(
 }
 
 pub(crate) fn decode_gif_image(bytes: &[u8], max_frame_bytes: u64) -> Result<SmallVec<[Frame; 1]>> {
-    let decoder = GifDecoder::new(Cursor::new(bytes))?;
+    use image::ImageDecoder as _;
+
+    let mut decoder = GifDecoder::new(Cursor::new(bytes))?;
+    // A GIF frame can be larger than the canvas, and the decoder has no limits by default.
+    // It holds the frame and up to two canvases at once.
+    let (width, height) = decoder.dimensions();
+    let canvas_bytes = rgba_bytes(width, height);
+    let decoder_budget = canvas_bytes
+        .saturating_mul(2)
+        .saturating_add(max_frame_bytes);
+    let mut limits = image::Limits::no_limits();
+    limits.max_alloc = Some(decoder_budget);
+    decoder.set_limits(limits)?;
     decode_animated_frames(decoder, "GIF", max_frame_bytes)
 }
 
@@ -4011,6 +4030,28 @@ mod image_tests {
         let frames = decode_gif_image(&full_frame, 4).expect("frame at the limit should decode");
         assert_eq!(frames.len(), 1);
         assert_too_large(decode_gif_image(&full_frame, 3));
+
+        // The decoder composites a frame that is smaller than the canvas into a third buffer.
+        let partial_frame = gif_with_canvas(2, 2);
+        let frames =
+            decode_gif_image(&partial_frame, 16).expect("canvas at the limit should decode");
+        assert_eq!(frames.len(), 1);
+        assert_too_large(decode_gif_image(&partial_frame, 15));
+    }
+
+    #[test]
+    fn test_gif_frame_larger_than_canvas_is_limited() {
+        let mut bytes = encode_image(
+            DynamicImage::ImageRgba8(RgbaImage::new(3, 3)),
+            image::ImageFormat::Gif,
+        );
+        // Shrink the canvas in the header to 1x1 and leave the 3x3 frame as it is.
+        bytes[6..10].copy_from_slice(&[1, 0, 1, 0]);
+
+        // The 1x1 canvas always fits, so the limit applies to the 36-byte frame.
+        let frames = decode_gif_image(&bytes, 36).expect("frame at the limit should decode");
+        assert_eq!(frames.len(), 1);
+        assert_too_large(decode_gif_image(&bytes, 35));
     }
 
     #[test]
