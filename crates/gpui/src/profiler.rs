@@ -1382,7 +1382,10 @@ impl WindowProfiler {
     /// Records the end of a view phase begun at `start`, journaling it when
     /// its own work reached [`VIEW_TIMING_FLOOR`].
     pub fn end_view(&mut self, start: Instant, name: &'static str, phase: ViewPhase) {
-        let end = Instant::now();
+        self.end_view_at(start, Instant::now(), name, phase);
+    }
+
+    fn end_view_at(&mut self, start: Instant, end: Instant, name: &'static str, phase: ViewPhase) {
         let duration = end.saturating_duration_since(start);
         let nested = self.nested_view_time.pop().unwrap_or_default();
         if let Some(parent_nested) = self.nested_view_time.last_mut() {
@@ -1728,6 +1731,52 @@ mod tests {
             profiler.record_present_at(now, now, true, true, false);
             assert_eq!(profiler.dirty_to_present_histogram.len(), 2);
         }
+    }
+
+    /// Only view phases whose own time, excluding nested views, reaches
+    /// [`VIEW_TIMING_FLOOR`] are journaled.
+    #[test]
+    fn view_phases_below_the_floor_are_not_journaled() {
+        let (journal, _guard) = journal::install_test_foreground_journal(64, 4);
+        let mut collector = journal.collector();
+        let mut profiler = WindowProfiler::new(WindowId::from(1)).expect("valid histograms");
+        let base = Instant::now();
+        let at = |us| base + Duration::from_micros(us);
+        let floor = VIEW_TIMING_FLOOR.as_micros() as u64;
+
+        // A fast phase on its own.
+        profiler.begin_view();
+        profiler.end_view_at(at(0), at(floor - 1), "Fast", ViewPhase::Paint);
+
+        // A slow child inside a parent whose own time is below the floor,
+        // even though its total time is above it.
+        profiler.begin_view();
+        profiler.begin_view();
+        profiler.end_view_at(at(10), at(10 + 2 * floor), "SlowChild", ViewPhase::Paint);
+        profiler.end_view_at(at(0), at(20 + 2 * floor), "FastParent", ViewPhase::Paint);
+
+        // A phase exactly at the floor.
+        profiler.begin_view();
+        profiler.end_view_at(at(0), at(floor), "AtFloor", ViewPhase::Prepaint);
+
+        let journaled: Vec<(&str, ViewPhase, Duration)> = collector
+            .collect_unseen()
+            .entries
+            .into_iter()
+            .filter_map(|entry| match entry {
+                journal::ForegroundJournalEntry::Event(journal::ForegroundEvent::View(timing)) => {
+                    Some((timing.name, timing.phase, timing.self_duration))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            journaled,
+            [
+                ("SlowChild", ViewPhase::Paint, 2 * VIEW_TIMING_FLOOR),
+                ("AtFloor", ViewPhase::Prepaint, VIEW_TIMING_FLOOR),
+            ]
+        );
     }
 
     #[test]

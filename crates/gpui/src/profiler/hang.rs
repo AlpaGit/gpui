@@ -1672,8 +1672,9 @@ mod tests {
 
     /// A slow view's draw is journaled under its type name with its own time,
     /// excluding a slow view nested inside it, even when it's embedded through
-    /// an `AnyView`; fast phases aren't journaled, and the draw records how
-    /// long each of its phases took.
+    /// an `AnyView`, and the draw records how long each of its phases took.
+    /// That fast phases aren't journaled is covered deterministically in
+    /// `profiler::tests`, since this test runs on the wall clock.
     #[gpui::test]
     fn slow_views_are_journaled_with_their_own_time(cx: &mut TestAppContext) {
         let (journal, _journal_guard) = install_test_foreground_journal(1024, 16);
@@ -1713,10 +1714,6 @@ mod tests {
         assert!(child.self_duration >= SLOW_CHILD_RENDER);
         assert!(parent.self_duration >= SLOW_PARENT_RENDER);
         assert!(parent_duration >= child_duration + parent.self_duration);
-        assert!(!events.iter().any(|event| matches!(
-            event,
-            ForegroundEvent::View(timing) if timing.phase == ViewPhase::Paint
-        )));
 
         let draw = events
             .iter()
