@@ -72,6 +72,66 @@ function resolveExamplePath(chapter, path) {
   return target;
 }
 
+function expandRustIncludes(code, chapterPath) {
+  return code.replace(rustIncludePattern, (_, indent, path, first, last) => {
+    const target = resolveExamplePath(chapterPath, path);
+    const lines = readFileSync(target, "utf8").split(/\r?\n/);
+    const start = Number(first);
+    const end = Number(last);
+    if (start < 1 || end < start || end > lines.length) {
+      throw new Error(`Invalid GPUI snippet range: ${path}:${first}:${last}`);
+    }
+    return lines
+      .slice(start - 1, end)
+      .map((line) => (line ? `${indent}${line}` : ""))
+      .join("\n");
+  });
+}
+
+export function chapterMarkdownHref(id) {
+  const segment = chapterSegment(id);
+  return segment ? `/docs/${segment}.md` : "/docs.md";
+}
+
+const chapterLinkPattern = /\]\(((?!\/|[\w+.-]+:)[^)#\s]+\.md)(#[^)\s]*)?\)/g;
+
+// Built here because the chapter paths only resolve in the Astro config.
+function chapterMarkdown(chapterPath, body) {
+  const isIntroduction =
+    chapterPath === resolve(chaptersRoot, `${introductionChapter.id}.md`);
+  let fence;
+  let renamedTitle = false;
+  const lines = body.split(/\r?\n/).map((line) => {
+    const marker = /^[ \t]*(`{3,}|~{3,})/.exec(line)?.[1];
+    if (fence) {
+      if (marker?.[0] === fence[0] && marker.length >= fence.length) {
+        fence = undefined;
+      }
+      return line;
+    }
+    if (marker) {
+      fence = marker;
+      return line;
+    }
+
+    if (isIntroduction && !renamedTitle && /^# /.test(line)) {
+      renamedTitle = true;
+      return `# ${introductionChapter.title}`;
+    }
+    return line
+      .replace(/^(#{1,6} .*?)\s+\{#[\w-]+\}\s*$/, "$1")
+      .replace(chapterLinkPattern, (link, path, hash = "") => {
+        const target = resolve(dirname(chapterPath), path);
+        if (!inside(chaptersRoot, target)) return link;
+        const id = chapterId(
+          relative(chaptersRoot, target).split(sep).join("/"),
+        );
+        return `](${chapterMarkdownHref(id)}${hash})`;
+      });
+  });
+  return `${expandRustIncludes(lines.join("\n"), chapterPath).trim()}\n`;
+}
+
 // Translate only the mdBook conventions used by the imported chapters.
 export function remarkGpuiDocs() {
   return (tree, file) => {
@@ -80,6 +140,15 @@ export function remarkGpuiDocs() {
       (!inside(chaptersRoot, file.path) && file.path !== communityPage)
     )
       return;
+
+    if (inside(chaptersRoot, file.path)) {
+      file.data.astro ??= {};
+      file.data.astro.frontmatter ??= {};
+      file.data.astro.frontmatter.markdown = chapterMarkdown(
+        file.path,
+        String(file.value).replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n/, ""),
+      );
+    }
 
     if (file.path === resolve(chaptersRoot, `${introductionChapter.id}.md`)) {
       const heading = tree.children.find(
@@ -114,24 +183,7 @@ export function remarkGpuiDocs() {
           }
         }
       } else if (node.type === "code") {
-        node.value = node.value.replace(
-          rustIncludePattern,
-          (_, indent, path, first, last) => {
-            const target = resolveExamplePath(file.path, path);
-            const lines = readFileSync(target, "utf8").split(/\r?\n/);
-            const start = Number(first);
-            const end = Number(last);
-            if (start < 1 || end < start || end > lines.length) {
-              throw new Error(
-                `Invalid GPUI snippet range: ${path}:${first}:${last}`,
-              );
-            }
-            return lines
-              .slice(start - 1, end)
-              .map((line) => (line ? `${indent}${line}` : ""))
-              .join("\n");
-          },
-        );
+        node.value = expandRustIncludes(node.value, file.path);
       }
       if (node.children) pending.push(...node.children);
     }

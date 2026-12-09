@@ -1,25 +1,15 @@
 ---
-import { getCollection, render } from "astro:content";
+import { render } from "astro:content";
 import ExampleGallery from "@/components/docs/ExampleGallery.astro";
 import DocsChapterLayout from "@/layouts/DocsChapterLayout.astro";
-import { chapterGroups } from "@/lib/docs-navigation";
+import { docsChapters } from "@/lib/docs-markdown";
 import { chapterSegment, introductionChapter } from "@/lib/gpui-docs.mjs";
 
 export async function getStaticPaths() {
-  const entries = await getCollection("gpuiDocs");
-  const byId = new Map(entries.map((entry) => [entry.id, entry]));
-  const chapters = chapterGroups.flatMap((group) => group.chapters);
-
-  return chapters.map(({ id }) => {
-    const entry = byId.get(id);
-    if (!entry)
-      throw new Error(`GPUI SUMMARY.md lists a missing chapter: ${id}`);
-
-    return {
-      params: { chapter: chapterSegment(id) },
-      props: { entry },
-    };
-  });
+  return (await docsChapters()).map((entry) => ({
+    params: { chapter: chapterSegment(entry.id) },
+    props: { entry },
+  }));
 }
 
 const { entry } = Astro.props;

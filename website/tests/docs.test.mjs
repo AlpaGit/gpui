@@ -222,3 +222,51 @@ test("shares one social card with page-specific metadata across the docs", async
     assert.equal(meta.get("twitter:image"), image, path);
   }
 });
+
+test("serves every docs page as Markdown at its URL plus .md", async () => {
+  const dist = new URL("../dist/", import.meta.url);
+  const docs = await readdir(new URL("docs/", dist), { recursive: true });
+  const pages = docs
+    .filter((path) => path.endsWith("index.html"))
+    .map((path) => `/docs/${path.replace(/index\.html$/, "")}`);
+  const headers = await readFile(new URL("_headers", dist), "utf8");
+
+  for (const href of pages) {
+    const html = await readFile(new URL(`.${href}index.html`, dist), "utf8");
+    if (/<meta[^>]+http-equiv="refresh"/i.test(html)) continue;
+    const path = `${href.replace(/\/$/, "")}.md`;
+    const markdown = await readFile(new URL(`.${path}`, dist), "utf8");
+    assert.match(markdown, /^# \S/, `${path} starts with its title`);
+    assert.doesNotMatch(markdown, /^---$/m, `${path} has no front matter`);
+    assert.ok(
+      !/\{\{#include|\{#[\w-]+\}/.test(markdown),
+      `${path} has raw directives`,
+    );
+    for (const [, link] of markdown.matchAll(
+      /\]\((\/[^)#\s]*)(?:#[^)]*)?\)/g,
+    )) {
+      assert.match(link, /^\/docs(?:\/.+)?\.md$/, `${path} → ${link}`);
+      await readFile(new URL(`.${link}`, dist));
+    }
+    assert.ok(
+      headers.includes(
+        `${path}\n  ! Content-Type\n  Content-Type: text/markdown; charset=utf-8\n`,
+      ),
+      `${path} is served as UTF-8 Markdown`,
+    );
+  }
+
+  const introduction = await readFile(new URL("docs.md", dist), "utf8");
+  assert.match(introduction, /^# Introduction\n/);
+  assert.ok(
+    introduction.includes(
+      "[system dependencies for your OS](/docs/installation.md#system-dependencies)",
+    ),
+  );
+  const entities = await readFile(
+    new URL("docs/concepts/entities.md", dist),
+    "utf8",
+  );
+  assert.ok(entities.includes("subscriber.count += event.increment * 2;"));
+  assert.ok(entities.includes("## Break reference cycles with `WeakEntity`\n"));
+});

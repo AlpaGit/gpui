@@ -6,6 +6,7 @@ import pagefind from "astro-pagefind";
 import rehypePrettyCode from "rehype-pretty-code";
 import rehypeSlug from "rehype-slug";
 import { remarkGpuiDocs } from "./src/lib/gpui-docs.mjs";
+import { markdownHeaders } from "./src/lib/markdown-headers.mjs";
 import { rehypeHeadingPermalinks } from "./src/lib/rehype-heading-permalinks.mjs";
 
 /** @type {import('rehype-pretty-code').Options} */
@@ -26,6 +27,7 @@ export default defineConfig({
   integrations: [
     react(),
     pagefind({ indexConfig: { include_characters: ["_"] } }),
+    markdownHeaders(),
   ],
   image: { service: passthroughImageService() },
   vite: {
