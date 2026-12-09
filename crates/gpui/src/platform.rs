@@ -3590,19 +3590,39 @@ pub struct Image {
     pub id: u64,
 }
 
+/// Limit for a still image's decoder output and for its RGBA copy.
+pub(crate) const MAX_DECODED_IMAGE_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB
+
+fn check_decoded_size(decoder: &impl image::ImageDecoder, max_decoded_bytes: u64) -> Result<()> {
+    // `image` only enforces its own limit in `ImageReader::decode`, which we don't use.
+    let (width, height) = decoder.dimensions();
+    let rgba_bytes = (u64::from(width) * u64::from(height)).saturating_mul(4);
+    let required_bytes = decoder.total_bytes().max(rgba_bytes);
+    if required_bytes > max_decoded_bytes {
+        anyhow::bail!(
+            "image of {width}x{height} pixels needs {required_bytes} bytes to decode, \
+             which exceeds the limit of {max_decoded_bytes} bytes"
+        );
+    }
+    Ok(())
+}
+
 pub(crate) fn decode_static_image(
     bytes: &[u8],
     format: image::ImageFormat,
+    max_decoded_bytes: u64,
 ) -> Result<SmallVec<[Frame; 1]>> {
     let decoder = image::ImageReader::with_format(Cursor::new(bytes), format)
         .into_decoder()
         .context("creating image decoder")?;
-    decode_static_image_from_decoder(decoder)
+    decode_static_image_from_decoder(decoder, max_decoded_bytes)
 }
 
 pub(crate) fn decode_static_image_from_decoder(
     mut decoder: impl image::ImageDecoder,
+    max_decoded_bytes: u64,
 ) -> Result<SmallVec<[Frame; 1]>> {
+    check_decoded_size(&decoder, max_decoded_bytes)?;
     let orientation = decoder
         .orientation()
         .context("reading decoder's orientation")?;
@@ -3650,14 +3670,17 @@ pub(crate) fn decode_gif_image(bytes: &[u8]) -> Result<SmallVec<[Frame; 1]>> {
     decode_animated_frames(decoder, "GIF")
 }
 
-pub(crate) fn decode_webp_image(bytes: &[u8]) -> Result<SmallVec<[Frame; 1]>> {
+pub(crate) fn decode_webp_image(
+    bytes: &[u8],
+    max_decoded_bytes: u64,
+) -> Result<SmallVec<[Frame; 1]>> {
     let mut decoder = WebPDecoder::new(Cursor::new(bytes))?;
 
     if decoder.has_animation() {
         let _ = decoder.set_background_color(Rgba([0, 0, 0, 0]));
         decode_animated_frames(decoder, "WebP")
     } else {
-        decode_static_image_from_decoder(decoder)
+        decode_static_image_from_decoder(decoder, max_decoded_bytes)
     }
 }
 
@@ -3750,20 +3773,22 @@ impl Image {
 
     /// Convert the clipboard image to an `ImageData` object.
     pub fn to_image_data(&self, svg_renderer: SvgRenderer) -> Result<Arc<RenderImage>> {
+        let max_bytes = MAX_DECODED_IMAGE_BYTES;
+        let decode_static = |format| decode_static_image(&self.bytes, format, max_bytes);
         let frames = match self.format {
             ImageFormat::Gif => decode_gif_image(&self.bytes)?,
-            ImageFormat::Png => decode_static_image(&self.bytes, image::ImageFormat::Png)?,
-            ImageFormat::Jpeg => decode_static_image(&self.bytes, image::ImageFormat::Jpeg)?,
-            ImageFormat::Webp => decode_webp_image(&self.bytes)?,
-            ImageFormat::Bmp => decode_static_image(&self.bytes, image::ImageFormat::Bmp)?,
-            ImageFormat::Tiff => decode_static_image(&self.bytes, image::ImageFormat::Tiff)?,
-            ImageFormat::Ico => decode_static_image(&self.bytes, image::ImageFormat::Ico)?,
+            ImageFormat::Png => decode_static(image::ImageFormat::Png)?,
+            ImageFormat::Jpeg => decode_static(image::ImageFormat::Jpeg)?,
+            ImageFormat::Webp => decode_webp_image(&self.bytes, max_bytes)?,
+            ImageFormat::Bmp => decode_static(image::ImageFormat::Bmp)?,
+            ImageFormat::Tiff => decode_static(image::ImageFormat::Tiff)?,
+            ImageFormat::Ico => decode_static(image::ImageFormat::Ico)?,
             ImageFormat::Svg => {
                 return svg_renderer
                     .render_single_frame(&self.bytes, 1.0)
                     .map_err(Into::into);
             }
-            ImageFormat::Pnm => decode_static_image(&self.bytes, image::ImageFormat::Pnm)?,
+            ImageFormat::Pnm => decode_static(image::ImageFormat::Pnm)?,
         };
 
         Ok(Arc::new(RenderImage::new(frames)))
@@ -3880,6 +3905,69 @@ mod image_tests {
         for pixel in bytes.chunks_exact(4) {
             assert_eq!(pixel, &[0xF8, 0xBD, 0x38, 0xFF]);
         }
+    }
+
+    fn encode_image(image: DynamicImage, format: image::ImageFormat) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        image
+            .write_to(&mut Cursor::new(&mut bytes), format)
+            .expect("image should encode");
+        bytes
+    }
+
+    fn assert_too_large<T>(result: Result<T>) {
+        match result {
+            Err(error) => assert!(error.to_string().contains("exceeds the limit"), "{error}"),
+            Ok(_) => panic!("expected a size limit error"),
+        }
+    }
+
+    #[test]
+    fn test_static_image_over_limit_is_rejected() {
+        // 16x32 grayscale, so the RGBA copy needs 2048 bytes.
+        let bytes = include_bytes!("../examples/image/exif-orientation-rotate-180.jpg");
+
+        let frames = decode_static_image(bytes, image::ImageFormat::Jpeg, 2048)
+            .expect("image at the limit should decode");
+        assert_eq!(frames.len(), 1);
+        assert_too_large(decode_static_image(bytes, image::ImageFormat::Jpeg, 2047));
+    }
+
+    #[test]
+    fn test_limit_applies_to_decoder_output() {
+        // 2x2 16-bit RGBA: the decoder's output needs 32 bytes and the RGBA copy 16.
+        let bytes = encode_image(
+            DynamicImage::ImageRgba16(image::ImageBuffer::new(2, 2)),
+            image::ImageFormat::Png,
+        );
+
+        decode_static_image(&bytes, image::ImageFormat::Png, 32)
+            .expect("image at the limit should decode");
+        assert_too_large(decode_static_image(&bytes, image::ImageFormat::Png, 31));
+    }
+
+    #[test]
+    fn test_static_webp_over_limit_is_rejected() {
+        let bytes = encode_image(
+            DynamicImage::ImageRgba8(RgbaImage::new(2, 2)),
+            image::ImageFormat::WebP,
+        );
+
+        let frames = decode_webp_image(&bytes, 16).expect("image at the limit should decode");
+        assert_eq!(frames.len(), 1);
+        assert_too_large(decode_webp_image(&bytes, 15));
+    }
+
+    #[test]
+    fn test_oversized_header_is_rejected_before_decoding() {
+        let svg_renderer = || SvgRenderer::new(Arc::new(()));
+
+        // The PNM has no pixel data, so only the check of the header against the real limit
+        // can produce this error.
+
+        // 12000x12000 needs 576 MB as RGBA, which is over the limit for still images.
+        let pnm = Image::from_bytes(ImageFormat::Pnm, b"P5\n12000 12000\n255\n".to_vec());
+        assert_too_large(pnm.to_image_data(svg_renderer()));
     }
 
     #[test]
