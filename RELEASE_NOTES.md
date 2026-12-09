@@ -43,10 +43,12 @@ renames **Unreleased** to the version and date, and starts a new empty
 ### Added
 
 - gpui_platform: `current_headless_renderer` returns a Direct3D 11 renderer on Windows, so headless screenshot tests and GPU benchmarks run there with the same pipelines that draw windows. ([#282](https://github.com/zed-industries/gpui/pull/282))
+- gpui: `PlatformTextSystem::font_table` returns a font's raw OpenType or Apple AAT table for a `FontTableTag`. It returns `None` by default, so existing implementations keep compiling. ([#311](https://github.com/zed-industries/gpui/pull/311))
 
 ### Changed
 
 - gpui_platform_linux: No longer depends on `smol`, and `gpui`'s `hot-reload` feature uses `async-io` directly instead of `smol`. The Linux sleep and wake listener now runs on GPUI's background executor instead of smol's global executor. ([#297](https://github.com/zed-industries/gpui/pull/297))
+- gpui: Adjacent text runs in the same font that differ only in color or decoration are shaped together when the font has no substitution rule that could cross the boundary. Kerning now applies across those boundaries, so some lines lay out slightly differently. ([#311](https://github.com/zed-industries/gpui/pull/311))
 
 ### Fixed
 
