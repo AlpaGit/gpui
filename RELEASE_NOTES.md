@@ -44,6 +44,6 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Changed
 
-- gpui: Fail to load images that would decode to more than 512 MiB, instead of allocating memory for them.
+- gpui: Fail to load images that would decode to more than 512 MiB, or to more than 128 MiB per animation frame, instead of allocating memory for them.
 
 ### Fixed

@@ -3593,6 +3593,9 @@ pub struct Image {
 /// Limit for a still image's decoder output and for its RGBA copy.
 pub(crate) const MAX_DECODED_IMAGE_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB
 
+/// Limit for one frame of a GIF or animated WebP. Lower because every frame is kept in memory.
+pub(crate) const MAX_DECODED_ANIMATION_FRAME_BYTES: u64 = 128 * 1024 * 1024; // 128 MiB
+
 fn check_decoded_size(decoder: &impl image::ImageDecoder, max_decoded_bytes: u64) -> Result<()> {
     // `image` only enforces its own limit in `ImageReader::decode`, which we don't use.
     let (width, height) = decoder.dimensions();
@@ -3638,9 +3641,11 @@ pub(crate) fn decode_static_image_from_decoder(
 }
 
 fn decode_animated_frames<'a>(
-    decoder: impl image::AnimationDecoder<'a>,
+    decoder: impl image::AnimationDecoder<'a> + image::ImageDecoder,
     format_name: &str,
+    max_frame_bytes: u64,
 ) -> Result<SmallVec<[Frame; 1]>> {
+    check_decoded_size(&decoder, max_frame_bytes)?;
     let mut frames = SmallVec::new();
 
     for frame in decoder.into_frames() {
@@ -3665,20 +3670,21 @@ fn decode_animated_frames<'a>(
     Ok(frames)
 }
 
-pub(crate) fn decode_gif_image(bytes: &[u8]) -> Result<SmallVec<[Frame; 1]>> {
+pub(crate) fn decode_gif_image(bytes: &[u8], max_frame_bytes: u64) -> Result<SmallVec<[Frame; 1]>> {
     let decoder = GifDecoder::new(Cursor::new(bytes))?;
-    decode_animated_frames(decoder, "GIF")
+    decode_animated_frames(decoder, "GIF", max_frame_bytes)
 }
 
 pub(crate) fn decode_webp_image(
     bytes: &[u8],
     max_decoded_bytes: u64,
+    max_frame_bytes: u64,
 ) -> Result<SmallVec<[Frame; 1]>> {
     let mut decoder = WebPDecoder::new(Cursor::new(bytes))?;
 
     if decoder.has_animation() {
         let _ = decoder.set_background_color(Rgba([0, 0, 0, 0]));
-        decode_animated_frames(decoder, "WebP")
+        decode_animated_frames(decoder, "WebP", max_frame_bytes)
     } else {
         decode_static_image_from_decoder(decoder, max_decoded_bytes)
     }
@@ -3774,12 +3780,13 @@ impl Image {
     /// Convert the clipboard image to an `ImageData` object.
     pub fn to_image_data(&self, svg_renderer: SvgRenderer) -> Result<Arc<RenderImage>> {
         let max_bytes = MAX_DECODED_IMAGE_BYTES;
+        let max_frame_bytes = MAX_DECODED_ANIMATION_FRAME_BYTES;
         let decode_static = |format| decode_static_image(&self.bytes, format, max_bytes);
         let frames = match self.format {
-            ImageFormat::Gif => decode_gif_image(&self.bytes)?,
+            ImageFormat::Gif => decode_gif_image(&self.bytes, max_frame_bytes)?,
             ImageFormat::Png => decode_static(image::ImageFormat::Png)?,
             ImageFormat::Jpeg => decode_static(image::ImageFormat::Jpeg)?,
-            ImageFormat::Webp => decode_webp_image(&self.bytes, max_bytes)?,
+            ImageFormat::Webp => decode_webp_image(&self.bytes, max_bytes, max_frame_bytes)?,
             ImageFormat::Bmp => decode_static(image::ImageFormat::Bmp)?,
             ImageFormat::Tiff => decode_static(image::ImageFormat::Tiff)?,
             ImageFormat::Ico => decode_static(image::ImageFormat::Ico)?,
@@ -3907,6 +3914,35 @@ mod image_tests {
         }
     }
 
+    /// 1x1 2-frame animated WebP (frame 0: red, frame 1: blue, 100ms delay each).
+    const ANIMATED_WEBP: &[u8] = &[
+        82, 73, 70, 70, 192, 0, 0, 0, 87, 69, 66, 80, 86, 80, 56, 88, 10, 0, 0, 0, 2, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 65, 78, 73, 77, 6, 0, 0, 0, 255, 255, 255, 255, 0, 0, 65, 78, 77, 70, 72, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 100, 0, 0, 2, 86, 80, 56, 32, 48, 0, 0, 0, 208,
+        1, 0, 157, 1, 42, 1, 0, 1, 0, 2, 0, 52, 37, 160, 2, 116, 186, 1, 248, 0, 3, 176, 0, 254,
+        240, 196, 11, 255, 32, 185, 97, 117, 200, 215, 255, 32, 63, 228, 7, 252, 128, 255, 248,
+        242, 0, 0, 0, 65, 78, 77, 70, 68, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 100, 0, 0,
+        0, 86, 80, 56, 32, 44, 0, 0, 0, 148, 1, 0, 157, 1, 42, 1, 0, 1, 0, 0, 0, 52, 37, 160, 2,
+        116, 186, 0, 3, 152, 0, 254, 249, 147, 111, 255, 144, 31, 255, 144, 31, 255, 144, 31, 255,
+        32, 63, 226, 23, 123, 32, 48, 0,
+    ];
+
+    /// A GIF whose canvas has the given size and whose single frame is 1x1.
+    fn gif_with_canvas(width: u16, height: u16) -> Vec<u8> {
+        let [width_low, width_high] = width.to_le_bytes();
+        let [height_low, height_high] = height.to_le_bytes();
+        let mut bytes = b"GIF89a".to_vec();
+        // Logical screen descriptor, with a global color table of two entries.
+        bytes.extend_from_slice(&[width_low, width_high, height_low, height_high, 0x80, 0, 0]);
+        // Global color table: black and white.
+        bytes.extend_from_slice(&[0, 0, 0, 0xFF, 0xFF, 0xFF]);
+        // Image descriptor of a 1x1 frame at the origin.
+        bytes.extend_from_slice(&[0x2C, 0, 0, 0, 0, 1, 0, 1, 0, 0]);
+        // LZW-compressed pixel data, then the trailer.
+        bytes.extend_from_slice(&[0x02, 0x02, 0x44, 0x01, 0x00, 0x3B]);
+        bytes
+    }
+
     fn encode_image(image: DynamicImage, format: image::ImageFormat) -> Vec<u8> {
         let mut bytes = Vec::new();
         image
@@ -3953,38 +3989,48 @@ mod image_tests {
             image::ImageFormat::WebP,
         );
 
-        let frames = decode_webp_image(&bytes, 16).expect("image at the limit should decode");
+        // A still image ignores the frame limit, whatever its value.
+        let frames = decode_webp_image(&bytes, 16, 0).expect("image at the limit should decode");
         assert_eq!(frames.len(), 1);
-        assert_too_large(decode_webp_image(&bytes, 15));
+        assert_too_large(decode_webp_image(&bytes, 15, u64::MAX));
+    }
+
+    #[test]
+    fn test_animated_webp_over_limit_is_rejected() {
+        // The limit applies to one 1x1 frame, not to the two frames together. An animation
+        // ignores the limit for still images, whatever its value.
+        let frames =
+            decode_webp_image(ANIMATED_WEBP, 0, 4).expect("frames at the limit should decode");
+        assert_eq!(frames.len(), 2);
+        assert_too_large(decode_webp_image(ANIMATED_WEBP, u64::MAX, 3));
+    }
+
+    #[test]
+    fn test_gif_over_limit_is_rejected() {
+        let full_frame = gif_with_canvas(1, 1);
+        let frames = decode_gif_image(&full_frame, 4).expect("frame at the limit should decode");
+        assert_eq!(frames.len(), 1);
+        assert_too_large(decode_gif_image(&full_frame, 3));
     }
 
     #[test]
     fn test_oversized_header_is_rejected_before_decoding() {
         let svg_renderer = || SvgRenderer::new(Arc::new(()));
 
-        // The PNM has no pixel data, so only the check of the header against the real limit
-        // can produce this error.
+        // The PNM has no pixel data and the GIF has one 1x1 frame, so only the check of the
+        // header against the real limits can produce this error.
 
         // 12000x12000 needs 576 MB as RGBA, which is over the limit for still images.
         let pnm = Image::from_bytes(ImageFormat::Pnm, b"P5\n12000 12000\n255\n".to_vec());
         assert_too_large(pnm.to_image_data(svg_renderer()));
+
+        // 6000x6000 needs 144 MB, which is over the limit for animation frames.
+        let gif = Image::from_bytes(ImageFormat::Gif, gif_with_canvas(6000, 6000));
+        assert_too_large(gif.to_image_data(svg_renderer()));
     }
 
     #[test]
     fn test_animated_webp_image_to_image_data_decodes_frames() {
-        // 1x1 2-frame animated WebP (frame 0: red, frame 1: blue, 100ms delay each).
-        const ANIMATED_WEBP: &[u8] = &[
-            82, 73, 70, 70, 192, 0, 0, 0, 87, 69, 66, 80, 86, 80, 56, 88, 10, 0, 0, 0, 2, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 65, 78, 73, 77, 6, 0, 0, 0, 255, 255, 255, 255, 0, 0, 65, 78, 77, 70,
-            72, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 100, 0, 0, 2, 86, 80, 56, 32, 48, 0,
-            0, 0, 208, 1, 0, 157, 1, 42, 1, 0, 1, 0, 2, 0, 52, 37, 160, 2, 116, 186, 1, 248, 0, 3,
-            176, 0, 254, 240, 196, 11, 255, 32, 185, 97, 117, 200, 215, 255, 32, 63, 228, 7, 252,
-            128, 255, 248, 242, 0, 0, 0, 65, 78, 77, 70, 68, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 100, 0, 0, 0, 86, 80, 56, 32, 44, 0, 0, 0, 148, 1, 0, 157, 1, 42, 1, 0, 1, 0, 0,
-            0, 52, 37, 160, 2, 116, 186, 0, 3, 152, 0, 254, 249, 147, 111, 255, 144, 31, 255, 144,
-            31, 255, 144, 31, 255, 32, 63, 226, 23, 123, 32, 48, 0,
-        ];
-
         let image = Image::from_bytes(ImageFormat::Webp, ANIMATED_WEBP.to_vec());
         let render_image = image.to_image_data(SvgRenderer::new(Arc::new(()))).unwrap();
 
