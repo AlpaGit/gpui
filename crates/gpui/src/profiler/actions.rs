@@ -83,7 +83,7 @@ impl ActionStatistics {
 
     #[cfg(feature = "profiler")]
     pub fn save_action_timing(&mut self) {
-        let now = Instant::now();
+        let now = super::now();
 
         let Some((action, started)) = self.running.take() else {
             // Actions are ran only on the foreground executor and therefore
@@ -138,7 +138,7 @@ impl ActionStatistics {
                 .map(|(name, start)| ActionTiming {
                     name,
                     start,
-                    end: Instant::now(),
+                    end: super::now(),
                 }),
         )
     }
@@ -187,7 +187,7 @@ pub(crate) fn update_running_action(
     action: &(dyn Action + 'static),
     cx: &mut crate::App,
 ) -> &'static str {
-    let now = Instant::now();
+    let now = super::now();
     let action = action.type_id();
     let action = cx.actions.try_resolve_action(&action).unwrap_or("un-named");
     ACTION_STATISTICS.lock().update_running_action(action, now);

@@ -193,6 +193,11 @@ impl BackgroundExecutor {
         self.inner.scheduler().clock().now()
     }
 
+    /// The scheduler's clock, which [`Self::now`] reads.
+    pub(crate) fn clock(&self) -> Arc<dyn gpui_scheduler::Clock> {
+        self.inner.scheduler().clock()
+    }
+
     /// Returns a task that will complete after the given duration.
     /// Depending on other concurrent tasks the elapsed duration may be longer
     /// than requested.

@@ -956,7 +956,7 @@ fn system_suspended_time() -> Option<Duration> {
 }
 
 pub(crate) fn record_power_transition(state: PowerState) {
-    with_journal(|journal| journal.power_transition(state, Instant::now()));
+    with_journal(|journal| journal.power_transition(state, super::now()));
 }
 
 /// Whether work that started at `start` spans a sleep or a wake. Such work
@@ -964,14 +964,14 @@ pub(crate) fn record_power_transition(state: PowerState) {
 pub(crate) fn power_interrupted_since(start: Instant) -> bool {
     let mut interrupted = false;
     with_journal(|journal| {
-        journal.detect_suspend(Instant::now());
+        journal.detect_suspend(super::now());
         interrupted = journal.power_interrupted_since(start);
     });
     interrupted
 }
 
 pub(crate) fn record_window_visibility(id: WindowId, visibility: WindowVisibility) {
-    with_journal(|journal| journal.set_visibility(id, visibility, Instant::now()));
+    with_journal(|journal| journal.set_visibility(id, visibility, super::now()));
 }
 
 /// Whether a frame sample that started at `start` was measured while the
@@ -979,7 +979,7 @@ pub(crate) fn record_window_visibility(id: WindowId, visibility: WindowVisibilit
 pub(crate) fn frame_sample_is_valid(id: WindowId, start: Instant) -> bool {
     let mut valid = true;
     with_journal(|journal| {
-        journal.detect_suspend(Instant::now());
+        journal.detect_suspend(super::now());
         valid = !journal.power_interrupted_since(start)
             && journal.windows.get(&id).is_none_or(|window| {
                 window.visibility.is_visible()
@@ -1013,13 +1013,13 @@ pub(crate) fn begin_foreground_turn() {
     // Observing before the turn's work takes its start time means a suspend
     // detected here never invalidates the work that follows it.
     with_journal(|journal| {
-        journal.detect_suspend(Instant::now());
+        journal.detect_suspend(super::now());
         journal.begin_turn();
     });
 }
 
 pub(crate) fn end_foreground_turn() {
-    with_journal(|journal| journal.end_turn(Instant::now()));
+    with_journal(|journal| journal.end_turn(super::now()));
 }
 
 pub(crate) fn record_task_poll(timing: TaskTiming) {
@@ -1084,7 +1084,7 @@ pub(crate) fn record_frame_pending(window_id: WindowId, dirty_at: Instant) {
 }
 
 pub(crate) fn record_window_closed(window_id: WindowId) {
-    let at = Instant::now();
+    let at = super::now();
     with_journal(|journal| journal.record_window_closed(window_id, at));
 }
 

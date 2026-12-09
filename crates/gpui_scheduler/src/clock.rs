@@ -3,7 +3,7 @@ use std::time::Duration;
 
 pub use web_time::{Instant, SystemTime};
 
-pub trait Clock {
+pub trait Clock: Send + Sync {
     fn utc_now(&self) -> SystemTime;
     fn now(&self) -> Instant;
 }

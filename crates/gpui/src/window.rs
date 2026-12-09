@@ -257,7 +257,7 @@ impl WindowInvalidator {
 
     #[cfg(feature = "profiler")]
     fn record_frame_dirty(inner: &mut WindowInvalidatorInner) -> Instant {
-        let dirty_at = *inner.frame_dirty.dirty_at.get_or_insert_with(Instant::now);
+        let dirty_at = *inner.frame_dirty.dirty_at.get_or_insert_with(profiler::now);
         inner.frame_dirty.invalidations += 1;
         dirty_at
     }
@@ -2207,7 +2207,7 @@ impl Window {
                     profiler::journal::record_platform_signal(profiler::journal::PlatformSignal {
                         window_id,
                         signal_at: request_frame_options.signal_at,
-                        handled_at: Instant::now(),
+                        handled_at: profiler::now(),
                         source: request_frame_options.signal_source,
                     });
                     (foreground_turn, window_id)
@@ -2231,7 +2231,7 @@ impl Window {
                     log::debug!("deferring re-entrant window draw request");
                     deferred_force_render |= request_frame_options.force_render;
                     #[cfg(feature = "profiler")]
-                    profiler::journal::record_reentrant_frame_skipped(window_id, Instant::now());
+                    profiler::journal::record_reentrant_frame_skipped(window_id, profiler::now());
                     return;
                 }
                 // Take the deferred flag first: `||` short-circuits, and leaving
@@ -2314,7 +2314,7 @@ impl Window {
                     #[cfg(feature = "profiler")]
                     profiler::journal::record_frame_skipped(
                         window_id,
-                        Instant::now(),
+                        profiler::now(),
                         if animation_frame_interval.is_some()
                             && animation_frame_interval == min_frame_interval
                         {
@@ -2426,7 +2426,7 @@ impl Window {
                 if !should_draw {
                     profiler::journal::record_frame_skipped(
                         window_id,
-                        Instant::now(),
+                        profiler::now(),
                         profiler::journal::FrameSkipReason::NoRenderNeeded,
                     );
                 }
@@ -2883,7 +2883,7 @@ impl Window {
         }
         #[cfg(feature = "profiler")]
         if self.invalidator.is_dirty() || self.needs_present.get() {
-            profiler::journal::record_frame_pending(self.handle.window_id(), Instant::now());
+            profiler::journal::record_frame_pending(self.handle.window_id(), profiler::now());
         }
     }
 
@@ -4389,12 +4389,12 @@ impl Window {
         #[cfg(feature = "profiler")]
         let _foreground_turn = profiler::journal::foreground_turn();
         #[cfg(feature = "profiler")]
-        let present_start = Instant::now();
+        let present_start = profiler::now();
         self.platform_window.draw(&self.rendered_frame.scene);
         #[cfg(feature = "profiler")]
         self.window_profiler.record_present(
             present_start,
-            Instant::now(),
+            profiler::now(),
             self.active.get(),
             !self.next_frame_callbacks.borrow().is_empty()
                 || self.scene_animation_interval.get().is_some(),
@@ -4484,11 +4484,11 @@ impl Window {
         // fill the window when their size is `auto`.
         let scale_factor = self.scale_factor();
         #[cfg(feature = "profiler")]
-        let request_layout_start = Instant::now();
+        let request_layout_start = profiler::now();
         let mut root_element = self.root.as_ref().unwrap().clone().into_any_element();
         let root_layout_id = root_element.request_layout(self, cx);
         #[cfg(feature = "profiler")]
-        let prepaint_start = Instant::now();
+        let prepaint_start = profiler::now();
         self.layout_engine
             .as_mut()
             .unwrap()
@@ -4527,7 +4527,7 @@ impl Window {
 
         // Now actually paint the elements.
         #[cfg(feature = "profiler")]
-        let paint_start = Instant::now();
+        let paint_start = profiler::now();
         self.invalidator.set_phase(DrawPhase::Paint);
         root_element.paint(self, cx);
 
@@ -4552,7 +4552,7 @@ impl Window {
             .record_draw_phases(profiler::DrawPhases {
                 request_layout: prepaint_start.duration_since(request_layout_start),
                 prepaint: paint_start.duration_since(prepaint_start),
-                paint: Instant::now().duration_since(paint_start),
+                paint: profiler::now().duration_since(paint_start),
             });
 
         // a11y may have been activated/deactivated halfway through the frame
@@ -9041,7 +9041,6 @@ mod tests {
         use crate::profiler::journal::{
             self, ForegroundJournalEntry, FrameSkipReason, IntervalBoundary,
         };
-        use gpui_scheduler::Instant;
 
         cx.app.borrow_mut().mode = crate::app::GpuiMode::Production;
         let window = cx.add_window(|_, _| EmptyView);
@@ -9051,8 +9050,11 @@ mod tests {
         let mut collector = journal.collector();
 
         for (signal_at, source) in [
-            (Some(Instant::now()), FrameRequestSource::NativeCallback),
-            (Some(Instant::now()), FrameRequestSource::LocalSchedule),
+            (
+                Some(cx.executor().now()),
+                FrameRequestSource::NativeCallback,
+            ),
+            (Some(cx.executor().now()), FrameRequestSource::LocalSchedule),
             (None, FrameRequestSource::NativeCallback),
         ] {
             platform_window.simulate_frame_request(RequestFrameOptions {
