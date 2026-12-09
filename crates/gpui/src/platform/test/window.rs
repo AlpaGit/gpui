@@ -65,6 +65,7 @@ pub(crate) struct TestWindowState {
     scale_factor: f32,
     appearance: WindowAppearance,
     background_appearance: WindowBackgroundAppearance,
+    #[cfg(test)]
     subpixel_rendering_supported: bool,
     decorations: Decorations,
     external_drag_files: Vec<(PathBuf, bool)>,
@@ -173,6 +174,7 @@ impl TestWindow {
             scale_factor: 2.0,
             appearance: WindowAppearance::Light,
             background_appearance: WindowBackgroundAppearance::Opaque,
+            #[cfg(test)]
             subpixel_rendering_supported: false,
             decorations: Decorations::default(),
             external_drag_files: Vec::new(),
@@ -544,7 +546,11 @@ impl PlatformWindow for TestWindow {
     }
 
     fn is_subpixel_rendering_supported(&self) -> bool {
-        self.0.lock().subpixel_rendering_supported
+        // Only gpui's own tests toggle this, so other builds such as benchmarks skip the lock.
+        std::cfg_select! {
+            test => { self.0.lock().subpixel_rendering_supported }
+            _ => { false }
+        }
     }
 
     fn set_title(&mut self, title: &str) {
