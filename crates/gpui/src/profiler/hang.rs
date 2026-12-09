@@ -10,9 +10,10 @@
 //! reports each completed activity interval containing hangs as a
 //! [`HangIncident`].
 
+use std::sync::Arc;
 use std::time::Duration;
 
-use gpui_scheduler::Instant;
+use gpui_scheduler::{Clock, Instant};
 use serde::Serialize;
 
 #[cfg(not(target_family = "wasm"))]
@@ -38,6 +39,8 @@ use super::journal::{
 /// Work that never yields back to the foreground is not observed until it does.
 pub struct HangDetector {
     collector: ForegroundJournalCollector,
+    /// The clock the journal's entries are timestamped with.
+    clock: Arc<dyn Clock>,
     sealer: IntervalSealer,
     threshold: Duration,
     frame_budget: Duration,
@@ -189,7 +192,8 @@ impl HangDetector {
     pub fn new(journal: ForegroundJournal, threshold: Duration, frame_budget: Duration) -> Self {
         Self {
             collector: journal.collector(),
-            sealer: IntervalSealer::new(crate::profiler::now()),
+            sealer: IntervalSealer::new(journal.clock().now()),
+            clock: journal.clock(),
             threshold,
             frame_budget,
             first_present_at: None,
@@ -205,6 +209,12 @@ impl HangDetector {
     /// isn't counted.
     pub fn take_active_time(&mut self, now: Instant, max_elapsed: Duration) -> Duration {
         self.activity.take(now, max_elapsed)
+    }
+
+    /// The current time on the clock the observed journal is timestamped
+    /// with.
+    pub(crate) fn now(&self) -> Instant {
+        self.clock.now()
     }
 
     /// When the first newly drawn frame observed by this detector finished
@@ -777,7 +787,8 @@ mod tests {
         let window_id = WindowId::from(0x51E17);
         let hang_end = start + FRAME_DEADLINE * 5;
         let presented_at = hang_end + Duration::from_millis(16);
-        let (journal, _journal_guard) = install_test_foreground_journal(64, 8);
+        let (journal, _journal_guard) =
+            install_test_foreground_journal(64, 8, crate::profiler::system_clock());
         let mut detector = HangDetector::new(journal, HANG_THRESHOLD, FRAME_BUDGET);
 
         let snapshots = detector.sealer.push_entries([
@@ -910,9 +921,8 @@ mod tests {
     fn hang_monitor_polls_on_its_interval_and_on_flush() {
         use super::{HangMonitor, HangMonitorPollReason};
 
-        let (journal, _guard) = install_test_foreground_journal(64, 4);
         let clock = Arc::new(TestClock::new());
-        crate::profiler::install_thread_clock(clock.clone());
+        let (journal, _guard) = install_test_foreground_journal(64, 4, clock.clone());
         // Each monitor reports on its own channel, which disconnects once the
         // monitor's thread has exited and dropped its callback.
         let spawn_monitor = |journal, interval| {
@@ -1074,7 +1084,8 @@ mod tests {
     /// move it.
     #[test]
     fn first_present_at_latches_on_the_first_observed_presentation() {
-        let (journal, _journal_guard) = install_test_foreground_journal(64, 8);
+        let (journal, _journal_guard) =
+            install_test_foreground_journal(64, 8, crate::profiler::system_clock());
         let mut detector = HangDetector::new(journal, HANG_THRESHOLD, FRAME_BUDGET);
         let window_id = WindowId::from(0x1A7C4);
 
@@ -1601,10 +1612,10 @@ mod tests {
     /// foreground task poll. Asserts the detector reports every one of them.
     #[gpui::test(iterations = 5)]
     fn detects_randomly_placed_foreground_hangs(mut rng: StdRng, cx: &mut TestAppContext) {
-        let (journal, _journal_guard) = install_test_foreground_journal(1024, 16);
+        let clock = test_clock(cx);
+        let (journal, _journal_guard) = install_test_foreground_journal(1024, 16, clock.clone());
         let mut detector = HangDetector::new(journal, HANG_THRESHOLD, FRAME_BUDGET);
 
-        let clock = test_clock(cx);
         let controls = HangControls {
             clock: clock.clone(),
             render: Rc::default(),
@@ -1695,9 +1706,9 @@ mod tests {
     /// long each of its phases took.
     #[gpui::test]
     fn slow_views_are_journaled_with_their_own_time(cx: &mut TestAppContext) {
-        let (journal, _journal_guard) = install_test_foreground_journal(1024, 16);
-        let mut collector = journal.collector();
         let clock = test_clock(cx);
+        let (journal, _journal_guard) = install_test_foreground_journal(1024, 16, clock.clone());
+        let mut collector = journal.collector();
         let (_view, cx) = cx.add_window_view(|_, cx| SlowParent {
             clock: clock.clone(),
             child: cx
@@ -1865,9 +1876,9 @@ mod tests {
     /// dispatchers call around a poll that blocks the foreground.
     fn simulate_blocked_foreground_poll(clock: &TestClock, duration: Duration) {
         let location = std::panic::Location::caller();
-        crate::profiler::update_running_task(SpawnTime(clock.now()), location);
+        crate::profiler::update_running_task_at(SpawnTime(clock.now()), location, clock.now());
         clock.advance(duration);
-        crate::profiler::save_task_timing();
+        crate::profiler::save_task_timing_at(clock.now());
     }
 
     fn task_poll_event(

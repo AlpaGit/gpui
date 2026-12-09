@@ -82,9 +82,7 @@ impl ActionStatistics {
     pub fn update_running_action(&mut self, _action: &'static str, _started: Instant) {}
 
     #[cfg(feature = "profiler")]
-    pub fn save_action_timing(&mut self) {
-        let now = super::now();
-
+    pub fn save_action_timing(&mut self, now: Instant) {
         let Some((action, started)) = self.running.take() else {
             // Actions are ran only on the foreground executor and therefore
             // sequentially _except_ in tests where they can run concurrently.
@@ -128,7 +126,7 @@ impl ActionStatistics {
         }
     }
     #[cfg(not(feature = "profiler"))]
-    pub fn save_action_timing(&mut self) {}
+    pub fn save_action_timing(&mut self, _now: Instant) {}
 
     pub fn longest_runtimes(&self, include_running: bool) -> impl Iterator<Item = ActionTiming> {
         self.longest_runtimes.iter().copied().chain(
@@ -138,7 +136,7 @@ impl ActionStatistics {
                 .map(|(name, start)| ActionTiming {
                     name,
                     start,
-                    end: super::now(),
+                    end: Instant::now(),
                 }),
         )
     }
@@ -185,19 +183,21 @@ static ACTION_STATISTICS: spin::Mutex<ActionStatistics> =
 #[cfg(feature = "profiler")]
 pub(crate) fn update_running_action(
     action: &(dyn Action + 'static),
+    started: Instant,
     cx: &mut crate::App,
 ) -> &'static str {
-    let now = super::now();
     let action = action.type_id();
     let action = cx.actions.try_resolve_action(&action).unwrap_or("un-named");
-    ACTION_STATISTICS.lock().update_running_action(action, now);
+    ACTION_STATISTICS
+        .lock()
+        .update_running_action(action, started);
     action
 }
 
 #[doc(hidden)]
 #[cfg(feature = "profiler")]
-pub(crate) fn save_action_timing() {
-    ACTION_STATISTICS.lock().save_action_timing();
+pub(crate) fn save_action_timing(ended: Instant) {
+    ACTION_STATISTICS.lock().save_action_timing(ended);
 }
 
 #[doc(hidden)]

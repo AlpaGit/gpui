@@ -22,7 +22,7 @@ use std::sync::{
 };
 use std::time::Duration;
 
-use gpui_scheduler::Instant;
+use gpui_scheduler::{Clock, Instant};
 use gpui_util::ResultExt;
 
 use super::{ActionTiming, FrameTiming, PresentTiming, TaskTiming, ViewTiming};
@@ -476,6 +476,9 @@ impl WindowFrameState {
 struct ForegroundJournalWriter {
     foreground_runnables: ForegroundRunnableCounter,
     publisher: JournalPublisher,
+    /// The clock of the app recording to this journal, which timestamps the
+    /// entries the journal stamps itself.
+    clock: Arc<dyn Clock>,
     turn_depth: usize,
     windows: FxHashMap<WindowId, WindowFrameState>,
     power: PowerState,
@@ -487,10 +490,15 @@ struct ForegroundJournalWriter {
 }
 
 impl ForegroundJournalWriter {
-    fn new(foreground_runnables: ForegroundRunnableCounter, publisher: JournalPublisher) -> Self {
+    fn new(
+        foreground_runnables: ForegroundRunnableCounter,
+        publisher: JournalPublisher,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
         Self {
             foreground_runnables,
             publisher,
+            clock,
             turn_depth: 0,
             windows: FxHashMap::default(),
             power: PowerState::Awake,
@@ -735,24 +743,28 @@ pub(crate) fn foreground_runnable_counter() -> ForegroundRunnableCounter {
     FOREGROUND_RUNNABLES.with(Clone::clone)
 }
 
-/// Starts journaling on the calling thread. Called once by `App` construction
-/// on the main thread; every other thread's recording calls are no-ops.
-/// Idempotent so that multiple `App`s on one thread (tests) share one journal.
-pub(crate) fn install_foreground_journal() -> ForegroundJournal {
+/// Starts journaling on the calling thread, timestamped with `clock`. Called
+/// once by `App` construction on the main thread with its scheduler's clock;
+/// every other thread's recording calls are no-ops. Idempotent so that
+/// multiple `App`s on one thread (tests) share one journal. It keeps the
+/// first app's clock, which the others share since they share its scheduler.
+pub(crate) fn install_foreground_journal(clock: Arc<dyn Clock>) -> ForegroundJournal {
     let foreground_runnables = foreground_runnable_counter();
     FOREGROUND_JOURNAL.with(|journal| {
         let mut journal = journal.borrow_mut();
         if let Some(journal) = journal.as_ref() {
             return ForegroundJournal {
                 ring: Arc::clone(&journal.publisher.ring),
+                clock: Arc::clone(&journal.clock),
             };
         }
 
         let (handle, publisher) =
-            ForegroundJournal::new(MAX_JOURNAL_ENTRIES, MAX_PENDING_JOURNAL_ENTRIES);
+            ForegroundJournal::new(MAX_JOURNAL_ENTRIES, MAX_PENDING_JOURNAL_ENTRIES, clock);
         *journal = Some(ForegroundJournalWriter::new(
             foreground_runnables,
             publisher,
+            Arc::clone(&handle.clock),
         ));
         handle
     })
@@ -776,20 +788,28 @@ impl Drop for TestForegroundJournalGuard {
     }
 }
 
-/// Installs a fresh journal for the duration of a test, isolated from
-/// whatever a previous test left on this thread. Used by tests outside this
-/// module (e.g. `bench_context`) that need to observe journal entries
-/// without interference from the shared per-thread journal.
+/// Installs a fresh journal timestamped with `clock` for the duration of a
+/// test, isolated from whatever a previous test left on this thread. Used by
+/// tests outside this module (e.g. `bench_context`) that need to observe
+/// journal entries without interference from the shared per-thread journal.
+/// Tests with an app pass its executor's clock, so the journal agrees with
+/// the window profilers recording to it.
 #[cfg(test)]
 pub(crate) fn install_test_foreground_journal(
     capacity: usize,
     pending_capacity: usize,
+    clock: Arc<dyn Clock>,
 ) -> (ForegroundJournal, TestForegroundJournalGuard) {
     let foreground_runnables = foreground_runnable_counter();
-    let (handle, publisher) = ForegroundJournal::new(capacity, pending_capacity);
+    let (handle, publisher) = ForegroundJournal::new(capacity, pending_capacity, clock);
     let previous = FOREGROUND_JOURNAL.with(|journal| {
         journal.borrow_mut().replace(
-            ForegroundJournalWriter::new(foreground_runnables, publisher).with_test_suspend_clock(),
+            ForegroundJournalWriter::new(
+                foreground_runnables,
+                publisher,
+                Arc::clone(&handle.clock),
+            )
+            .with_test_suspend_clock(),
         )
     });
     (
@@ -956,7 +976,7 @@ fn system_suspended_time() -> Option<Duration> {
 }
 
 pub(crate) fn record_power_transition(state: PowerState) {
-    with_journal(|journal| journal.power_transition(state, super::now()));
+    with_journal(|journal| journal.power_transition(state, journal.clock.now()));
 }
 
 /// Whether work that started at `start` spans a sleep or a wake. Such work
@@ -964,14 +984,14 @@ pub(crate) fn record_power_transition(state: PowerState) {
 pub(crate) fn power_interrupted_since(start: Instant) -> bool {
     let mut interrupted = false;
     with_journal(|journal| {
-        journal.detect_suspend(super::now());
+        journal.detect_suspend(journal.clock.now());
         interrupted = journal.power_interrupted_since(start);
     });
     interrupted
 }
 
 pub(crate) fn record_window_visibility(id: WindowId, visibility: WindowVisibility) {
-    with_journal(|journal| journal.set_visibility(id, visibility, super::now()));
+    with_journal(|journal| journal.set_visibility(id, visibility, journal.clock.now()));
 }
 
 /// Whether a frame sample that started at `start` was measured while the
@@ -979,7 +999,7 @@ pub(crate) fn record_window_visibility(id: WindowId, visibility: WindowVisibilit
 pub(crate) fn frame_sample_is_valid(id: WindowId, start: Instant) -> bool {
     let mut valid = true;
     with_journal(|journal| {
-        journal.detect_suspend(super::now());
+        journal.detect_suspend(journal.clock.now());
         valid = !journal.power_interrupted_since(start)
             && journal.windows.get(&id).is_none_or(|window| {
                 window.visibility.is_visible()
@@ -1013,13 +1033,13 @@ pub(crate) fn begin_foreground_turn() {
     // Observing before the turn's work takes its start time means a suspend
     // detected here never invalidates the work that follows it.
     with_journal(|journal| {
-        journal.detect_suspend(super::now());
+        journal.detect_suspend(journal.clock.now());
         journal.begin_turn();
     });
 }
 
 pub(crate) fn end_foreground_turn() {
-    with_journal(|journal| journal.end_turn(super::now()));
+    with_journal(|journal| journal.end_turn(journal.clock.now()));
 }
 
 pub(crate) fn record_task_poll(timing: TaskTiming) {
@@ -1084,8 +1104,7 @@ pub(crate) fn record_frame_pending(window_id: WindowId, dirty_at: Instant) {
 }
 
 pub(crate) fn record_window_closed(window_id: WindowId) {
-    let at = super::now();
-    with_journal(|journal| journal.record_window_closed(window_id, at));
+    with_journal(|journal| journal.record_window_closed(window_id, journal.clock.now()));
 }
 
 const SLOT_WRITER: usize = 1 << (usize::BITS - 1);
@@ -1307,17 +1326,28 @@ impl JournalPublisher {
 #[derive(Clone)]
 pub struct ForegroundJournal {
     ring: Arc<JournalRing>,
+    clock: Arc<dyn Clock>,
 }
 
 impl ForegroundJournal {
-    fn new(capacity: usize, pending_capacity: usize) -> (Self, JournalPublisher) {
+    fn new(
+        capacity: usize,
+        pending_capacity: usize,
+        clock: Arc<dyn Clock>,
+    ) -> (Self, JournalPublisher) {
         let ring = Arc::new(JournalRing::new(capacity));
         (
             Self {
                 ring: Arc::clone(&ring),
+                clock,
             },
             JournalPublisher::new(ring, pending_capacity),
         )
+    }
+
+    /// The clock this journal's entries are timestamped with.
+    pub(crate) fn clock(&self) -> Arc<dyn Clock> {
+        Arc::clone(&self.clock)
     }
 
     /// Creates an independent collector that observes entries offered after
@@ -1522,7 +1552,8 @@ mod tests {
 
     #[test]
     fn platform_signals_are_journaled_without_sealing_or_occupying_time() {
-        let (journal, _guard) = install_test_foreground_journal(32, 4);
+        let (journal, _guard) =
+            install_test_foreground_journal(32, 4, crate::profiler::system_clock());
         let mut collector = journal.collector();
         let start = Instant::now();
         let mut sealer = IntervalSealer::new(start);
@@ -1658,7 +1689,8 @@ mod tests {
 
     #[test]
     fn reentrant_skip_does_not_seal_the_enclosing_draw() {
-        let (journal, _guard) = install_test_foreground_journal(32, 4);
+        let (journal, _guard) =
+            install_test_foreground_journal(32, 4, crate::profiler::system_clock());
         let mut collector = journal.collector();
         let start = Instant::now();
         let window_id = WindowId::from(1);
@@ -1727,7 +1759,8 @@ mod tests {
 
     #[test]
     fn power_interruption_drops_the_poll_before_small_poll_folding() {
-        let (journal, _guard) = install_test_foreground_journal(32, 4);
+        let (journal, _guard) =
+            install_test_foreground_journal(32, 4, crate::profiler::system_clock());
         let mut collector = journal.collector();
         let start = Instant::now();
         begin_foreground_turn();
@@ -1764,7 +1797,8 @@ mod tests {
 
     #[test]
     fn a_poll_spanning_an_unnotified_suspend_is_dropped() {
-        let (journal, _guard) = install_test_foreground_journal(32, 4);
+        let (journal, _guard) =
+            install_test_foreground_journal(32, 4, crate::profiler::system_clock());
         let mut collector = journal.collector();
         let window = WindowId::from(1);
         record_frame_pending(window, Instant::now());
@@ -1799,7 +1833,8 @@ mod tests {
 
     #[test]
     fn suspend_clock_ignores_jitter_and_notified_suspends() {
-        let (journal, _guard) = install_test_foreground_journal(32, 4);
+        let (journal, _guard) =
+            install_test_foreground_journal(32, 4, crate::profiler::system_clock());
         let mut collector = journal.collector();
         record_power_transition(PowerState::Suspended);
         advance_test_suspended_time(Duration::from_secs(60));
@@ -2403,7 +2438,8 @@ mod tests {
     #[test]
     fn collect_unseen_returns_each_entry_once_in_order() {
         let start = Instant::now();
-        let (journal, mut publisher) = ForegroundJournal::new(32, 4);
+        let (journal, mut publisher) =
+            ForegroundJournal::new(32, 4, crate::profiler::system_clock());
         let mut collector = journal.collector();
         let timestamps: Vec<Instant> = (0..19)
             .map(|i| start + Duration::from_micros(i as u64 + 1))
@@ -2438,7 +2474,8 @@ mod tests {
         const ENTRY_COUNT: u64 = 20_000;
 
         let origin = Instant::now();
-        let (journal, mut publisher) = ForegroundJournal::new(8, 4);
+        let (journal, mut publisher) =
+            ForegroundJournal::new(8, 4, crate::profiler::system_clock());
         let mut collector = journal.collector();
         let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let collector_done = Arc::clone(&done);
@@ -3130,7 +3167,7 @@ mod tests {
             ),
         ) {
             let origin = Instant::now();
-            let (journal, mut publisher) = ForegroundJournal::new(capacity, pending_capacity);
+            let (journal, mut publisher) = ForegroundJournal::new(capacity, pending_capacity, crate::profiler::system_clock());
             let mut collectors = vec![journal.collector()];
             let mut model_collectors = vec![0];
             let mut model = ModelRing::new(capacity, pending_capacity);
@@ -3471,10 +3508,15 @@ mod tests {
     fn test_journal(
         foreground_runnables: ForegroundRunnableCounter,
     ) -> (ForegroundJournalWriter, ForegroundJournalCollector) {
-        let (journal, publisher) = ForegroundJournal::new(256, 8);
+        let (journal, publisher) = ForegroundJournal::new(256, 8, crate::profiler::system_clock());
         let collector = journal.collector();
         (
-            ForegroundJournalWriter::new(foreground_runnables, publisher).with_test_suspend_clock(),
+            ForegroundJournalWriter::new(
+                foreground_runnables,
+                publisher,
+                crate::profiler::system_clock(),
+            )
+            .with_test_suspend_clock(),
             collector,
         )
     }

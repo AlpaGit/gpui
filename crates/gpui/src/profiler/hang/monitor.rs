@@ -84,7 +84,6 @@ impl HangMonitor {
         F: FnMut(HangMonitorPoll) + Send + 'static,
     {
         let (requests, receiver) = mpsc::channel();
-        let clock = crate::profiler::ProfilerClock::current();
         std::thread::Builder::new()
             .name("HangDetection".to_string())
             .spawn(move || {
@@ -95,7 +94,7 @@ impl HangMonitor {
                         Err(RecvTimeoutError::Disconnected) => break,
                     };
                     let incidents = detector.poll();
-                    let active_time = detector.take_active_time(clock.now(), interval * 2);
+                    let active_time = detector.take_active_time(detector.now(), interval * 2);
                     on_poll(HangMonitorPoll {
                         incidents,
                         first_present_at: detector.first_present_at(),

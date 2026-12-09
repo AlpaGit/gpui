@@ -1,6 +1,8 @@
 //! Profiling utilities for task, frame, and thread performance tracking.
 
-use gpui_scheduler::{Clock, Instant, SpawnTime};
+#[cfg(feature = "profiler")]
+use gpui_scheduler::Clock;
+use gpui_scheduler::{Instant, SpawnTime};
 use gpui_util::collections::FxHashMap;
 #[cfg(feature = "profiler")]
 use hdrhistogram::Histogram;
@@ -8,7 +10,7 @@ use itertools::Itertools;
 #[cfg(feature = "profiler")]
 use smallvec::SmallVec;
 use std::{
-    cell::{LazyCell, RefCell},
+    cell::LazyCell,
     collections::VecDeque,
     hash::{DefaultHasher, Hash, Hasher},
     sync::{
@@ -28,45 +30,24 @@ pub use actions::{ActionStatistics, ActionTiming, take_action_stats};
 
 use serde::{Deserialize, Serialize};
 
-thread_local! {
-    static THREAD_CLOCK: RefCell<Option<Arc<dyn Clock>>> = const { RefCell::new(None) };
-}
-
-/// Makes `clock` the clock the profiler reads on this thread. [`crate::App`]
-/// installs its scheduler's clock on the thread it's created on, so profiling
-/// under the test scheduler measures its deterministic clock.
-pub(crate) fn install_thread_clock(clock: Arc<dyn Clock>) {
-    THREAD_CLOCK.set(Some(clock));
-}
-
-/// The current time as the profiler measures it: the clock installed on this
-/// thread with [`install_thread_clock`], or the system clock on threads
-/// without one, such as background worker threads.
-pub(crate) fn now() -> Instant {
-    THREAD_CLOCK.with_borrow(|clock| {
-        clock
-            .as_ref()
-            .map_or_else(Instant::now, |clock| clock.now())
-    })
-}
-
-/// The profiler clock of the thread it was taken on, for reading the same
-/// clock from another thread.
+/// The system clock, for profiling outside an app, where there's no
+/// scheduler clock to read.
 #[cfg(feature = "profiler")]
-#[derive(Clone)]
-pub(crate) struct ProfilerClock(Option<Arc<dyn Clock>>);
+pub(crate) fn system_clock() -> Arc<dyn Clock> {
+    Arc::new(SystemClock)
+}
 
 #[cfg(feature = "profiler")]
-impl ProfilerClock {
-    /// The profiler clock of the current thread.
-    pub(crate) fn current() -> Self {
-        Self(THREAD_CLOCK.with_borrow(Clone::clone))
+struct SystemClock;
+
+#[cfg(feature = "profiler")]
+impl Clock for SystemClock {
+    fn utc_now(&self) -> gpui_scheduler::SystemTime {
+        gpui_scheduler::SystemTime::now()
     }
 
-    pub(crate) fn now(&self) -> Instant {
-        self.0
-            .as_ref()
-            .map_or_else(Instant::now, |clock| clock.now())
+    fn now(&self) -> Instant {
+        Instant::now()
     }
 }
 
@@ -149,7 +130,7 @@ pub struct ActiveTiming {
 impl TaskTiming {
     /// A task timing with a duration of zero. Any task will replace this in history.
     pub fn placeholder() -> Self {
-        let now = now();
+        let now = Instant::now();
         Self {
             location: std::panic::Location::caller(),
             spawned: SpawnTime(now),
@@ -204,7 +185,7 @@ impl ThreadTaskTimings {
                         location: running.location,
                         spawned: running.spawned,
                         start: running.start,
-                        end: YieldTime(now()),
+                        end: YieldTime(Instant::now()),
                     })
                 }
 
@@ -247,7 +228,7 @@ impl ThreadTaskStatistics {
                         start,
                     }) = timings.running
                 {
-                    let end = YieldTime(now());
+                    let end = YieldTime(Instant::now());
                     let timing = TaskTiming {
                         location,
                         spawned,
@@ -624,8 +605,8 @@ impl ThreadTimings {
         &mut self,
         spawned: SpawnTime,
         location: &'static std::panic::Location<'_>,
+        start: Instant,
     ) {
-        let start = now();
         self.running = Some(ActiveTiming {
             spawned,
             location,
@@ -633,7 +614,13 @@ impl ThreadTimings {
         });
     }
     #[cfg(not(feature = "profiler"))]
-    pub fn update_running_task(&mut self, _: SpawnTime, _: &'static std::panic::Location<'_>) {}
+    pub fn update_running_task(
+        &mut self,
+        _: SpawnTime,
+        _: &'static std::panic::Location<'_>,
+        _: Instant,
+    ) {
+    }
 
     #[cfg(feature = "profiler")]
     pub fn save_task_timing(&mut self, ended: YieldTime) -> TaskTiming {
@@ -685,7 +672,7 @@ impl ThreadTimings {
                             spawned: running.spawned,
                             location: running.location,
                             start: running.start,
-                            end: YieldTime(now()),
+                            end: YieldTime(Instant::now()),
                         }),
                 )
                 .collect(),
@@ -711,17 +698,37 @@ impl Drop for ThreadTimings {
 }
 
 #[doc(hidden)]
+/// Records that the task spawned at `spawned` from `location` started a poll.
+/// Called by the platform dispatchers, whose clock is the system clock.
 pub fn update_running_task(spawned: SpawnTime, location: &'static std::panic::Location<'_>) {
+    update_running_task_at(spawned, location, Instant::now());
+}
+
+/// [`update_running_task`] with the poll's start time read from the clock of
+/// the dispatcher polling it.
+pub(crate) fn update_running_task_at(
+    spawned: SpawnTime,
+    location: &'static std::panic::Location<'_>,
+    start: Instant,
+) {
     #[cfg(feature = "profiler")]
     journal::begin_foreground_turn();
     THREAD_TIMINGS.with(|timings| {
-        timings.lock().update_running_task(spawned, location);
+        timings.lock().update_running_task(spawned, location, start);
     });
 }
 
 #[doc(hidden)]
+/// Records that the poll begun with [`update_running_task`] yielded. Called by
+/// the platform dispatchers, whose clock is the system clock.
 pub fn save_task_timing() {
-    let yielded_at = YieldTime(now());
+    save_task_timing_at(Instant::now());
+}
+
+/// [`save_task_timing`] with the yield time read from the same clock as the
+/// poll's start.
+pub(crate) fn save_task_timing_at(yielded_at: Instant) {
+    let yielded_at = YieldTime(yielded_at);
     #[cfg(feature = "profiler")]
     {
         let timing = THREAD_TIMINGS.with(|timings| timings.lock().save_task_timing(yielded_at));
@@ -1235,6 +1242,7 @@ enum WindowActivity {
 #[cfg(feature = "profiler")]
 pub struct WindowProfiler {
     window_id: WindowId,
+    clock: Arc<dyn Clock>,
     active_activities: SmallVec<[WindowActivity; 4]>,
     active_actions: SmallVec<[(&'static str, Instant); 2]>,
     dirty_to_present_histogram: Histogram<u64>,
@@ -1263,10 +1271,18 @@ pub struct WindowProfiler {
 
 #[cfg(feature = "profiler")]
 impl WindowProfiler {
-    /// Creates a profiler for a window.
+    /// Creates a profiler for a window that measures time with the system
+    /// clock.
     pub fn new(window_id: WindowId) -> anyhow::Result<Self> {
+        Self::with_clock(window_id, system_clock())
+    }
+
+    /// Creates a profiler for a window that measures time with `clock`, the
+    /// clock of the window's app scheduler.
+    pub(crate) fn with_clock(window_id: WindowId, clock: Arc<dyn Clock>) -> anyhow::Result<Self> {
         let profiler = Self {
             window_id,
+            clock,
             active_activities: SmallVec::new(),
             active_actions: SmallVec::new(),
             dirty_to_present_histogram: Histogram::new(3).map_err(|error| {
@@ -1299,8 +1315,13 @@ impl WindowProfiler {
             draw_phases: DrawPhases::default(),
             nested_view_time: SmallVec::new(),
         };
-        journal::record_frame_pending(window_id, now());
+        journal::record_frame_pending(window_id, profiler.now());
         Ok(profiler)
+    }
+
+    /// The current time on this profiler's clock.
+    pub(crate) fn now(&self) -> Instant {
+        self.clock.now()
     }
 
     /// Records the beginning of an input dispatch. `kind` names the platform
@@ -1308,7 +1329,7 @@ impl WindowProfiler {
     pub fn begin_input(&mut self, kind: &'static str) {
         journal::begin_foreground_turn();
         self.active_activities.push(WindowActivity::Input {
-            started_at: now(),
+            started_at: self.now(),
             kind,
         });
     }
@@ -1325,7 +1346,7 @@ impl WindowProfiler {
             journal::record_input(journal::InputTiming {
                 kind,
                 start: started_at,
-                end: now(),
+                end: self.now(),
                 caused_invalidation,
             });
         }
@@ -1357,8 +1378,9 @@ impl WindowProfiler {
     /// Records the beginning of an action handler.
     pub fn begin_action_handler(&mut self, action: &(dyn Action + 'static), cx: &mut App) {
         journal::begin_foreground_turn();
-        let name = actions::update_running_action(action, cx);
-        self.active_actions.push((name, now()));
+        let start = self.now();
+        let name = actions::update_running_action(action, start, cx);
+        self.active_actions.push((name, start));
     }
 
     /// Records the end of the current action handler.
@@ -1366,18 +1388,15 @@ impl WindowProfiler {
         // Dual-write to the legacy aggregate store; its single global running
         // slot misbehaves when tests run actions concurrently, which is why
         // the journal entry is tracked here on the window instead.
-        actions::save_action_timing();
+        let end = self.now();
+        actions::save_action_timing(end);
         let Some((name, start)) = self.active_actions.pop() else {
             debug_assert!(false, "action handler must be begun before it ends");
             journal::end_foreground_turn();
             return;
         };
         if !journal::power_interrupted_since(start) {
-            journal::record_action(ActionTiming {
-                name,
-                start,
-                end: now(),
-            });
+            journal::record_action(ActionTiming { name, start, end });
         }
         journal::end_foreground_turn();
     }
@@ -1403,7 +1422,7 @@ impl WindowProfiler {
     /// Records the beginning of a window draw.
     pub fn begin_draw(&mut self) {
         journal::begin_foreground_turn();
-        let started_at = now();
+        let started_at = self.now();
         journal::record_frame_pending(self.window_id, started_at);
         self.active_activities
             .push(WindowActivity::Draw { started_at });
@@ -1418,13 +1437,13 @@ impl WindowProfiler {
     /// time to pass to [`WindowProfiler::end_view`].
     pub fn begin_view(&mut self) -> Instant {
         self.nested_view_time.push(Duration::ZERO);
-        now()
+        self.now()
     }
 
     /// Records the end of a view phase begun at `start`, journaling it when
     /// its own work reached [`VIEW_TIMING_FLOOR`].
     pub fn end_view(&mut self, start: Instant, name: &'static str, phase: ViewPhase) {
-        let end = now();
+        let end = self.now();
         let duration = end.saturating_duration_since(start);
         let nested = self.nested_view_time.pop().unwrap_or_default();
         if let Some(parent_nested) = self.nested_view_time.last_mut() {
@@ -1453,7 +1472,7 @@ impl WindowProfiler {
             return Duration::ZERO;
         };
 
-        let draw_end = now();
+        let draw_end = self.now();
         // Taken even when the draw isn't recorded, so a later draw can't claim it.
         let signal_at = self.frame_signal_at.take();
         let dirty_at = dirty_at.filter(|at| journal::frame_sample_is_valid(self.window_id, *at));
@@ -1738,7 +1757,8 @@ mod tests {
     #[test]
     fn interruptions_drop_latency_samples_but_hiding_keeps_draw_work() {
         for sleep in [false, true] {
-            let (_journal, _guard) = journal::install_test_foreground_journal(64, 4);
+            let (_journal, _guard) =
+                journal::install_test_foreground_journal(64, 4, system_clock());
             let id = WindowId::from(1);
             let mut profiler = WindowProfiler::new(id).expect("valid histograms");
             let old = Instant::now() - Duration::from_secs(1);
@@ -1776,11 +1796,11 @@ mod tests {
     /// [`VIEW_TIMING_FLOOR`] are journaled.
     #[test]
     fn view_phases_below_the_floor_are_not_journaled() {
-        let (journal, _guard) = journal::install_test_foreground_journal(64, 4);
-        let mut collector = journal.collector();
         let clock = Arc::new(gpui_scheduler::TestClock::new());
-        install_thread_clock(clock.clone());
-        let mut profiler = WindowProfiler::new(WindowId::from(1)).expect("valid histograms");
+        let (journal, _guard) = journal::install_test_foreground_journal(64, 4, clock.clone());
+        let mut collector = journal.collector();
+        let mut profiler =
+            WindowProfiler::with_clock(WindowId::from(1), clock.clone()).expect("valid histograms");
         let tick = Duration::from_micros(1);
 
         // A fast phase on its own.
@@ -1858,7 +1878,7 @@ mod tests {
 
     #[test]
     fn frames_are_split_by_refresh_interval_and_classified() {
-        let (_journal, _guard) = journal::install_test_foreground_journal(64, 4);
+        let (_journal, _guard) = journal::install_test_foreground_journal(64, 4, system_clock());
         let mut profiler = WindowProfiler::new(WindowId::from(1)).expect("valid histograms");
         let sixty_hertz = Duration::from_secs(1) / 60;
         let one_hundred_twenty_hertz = Duration::from_secs(1) / 120;

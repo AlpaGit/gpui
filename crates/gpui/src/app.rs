@@ -1093,9 +1093,9 @@ impl App {
             background_executor.is_main_thread(),
             "must construct App on main thread"
         );
-        crate::profiler::install_thread_clock(background_executor.clock());
         #[cfg(feature = "profiler")]
-        let foreground_journal = crate::profiler::journal::install_foreground_journal();
+        let foreground_journal =
+            crate::profiler::journal::install_foreground_journal(background_executor.clock());
         let synced_animation_epoch = background_executor.now();
 
         let text_system = Arc::new(TextSystem::new(platform.text_system()));
