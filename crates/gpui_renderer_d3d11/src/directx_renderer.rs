@@ -546,6 +546,24 @@ impl D3D11Renderer {
                 PrimitiveBatch::Surfaces(range) => self.draw_surfaces(&scene.surfaces[range]),
                 // Native views are only composited on macOS.
                 PrimitiveBatch::NativeViews(_) => Ok(()),
+                // BUBBLE: images with effects and group opacity layers are only drawn by the
+                // wgpu renderer (`gpui_platform/wgpu`). Logged once.
+                PrimitiveBatch::PolychromeEffectSprites { .. } => {
+                    static REPORTED: std::sync::Once = std::sync::Once::new();
+                    REPORTED.call_once(|| {
+                        log::error!(
+                            "images with effects (tint, transformation) are not drawn by the Direct3D 11 renderer"
+                        );
+                    });
+                    Ok(())
+                }
+                PrimitiveBatch::OpacityLayers(_) => {
+                    static REPORTED: std::sync::Once = std::sync::Once::new();
+                    REPORTED.call_once(|| {
+                        log::error!("opacity layers are not drawn by the Direct3D 11 renderer");
+                    });
+                    Ok(())
+                }
             }
             .with_context(|| {
                 format!(
