@@ -64,6 +64,7 @@ async-channel = { version = "2.5", default-features = false }
 async-io = "2.6"
 async-process = "2.6"
 async-task = "4.8.0"
+base64 = "0.22"
 async-tungstenite = "0.33"
 backtrace = "0.3"
 bitflags = "2.6.0"

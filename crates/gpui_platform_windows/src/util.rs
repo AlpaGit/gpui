@@ -1,3 +1,4 @@
+// BUBBLE: `with_dll_library` retiré, il ne servait qu'au moteur Direct3D 11.
 use std::sync::OnceLock;
 
 use gpui_util::ResultExt;
@@ -99,7 +100,12 @@ pub(crate) fn load_cursor(style: CursorStyle) -> Option<HCURSOR> {
     static SIZENWSE: OnceLock<SafeCursor> = OnceLock::new();
     static SIZENESW: OnceLock<SafeCursor> = OnceLock::new();
     static NO: OnceLock<SafeCursor> = OnceLock::new();
+    // BUBBLE: formes système ou ressources Chromium chargées au premier usage.
+    static SIZEALL: OnceLock<SafeCursor> = OnceLock::new();
+    static HELP: OnceLock<SafeCursor> = OnceLock::new();
+    static WAIT: OnceLock<SafeCursor> = OnceLock::new();
     let (lock, name) = match style {
+        CursorStyle::Arrow => (&ARROW, IDC_ARROW),
         CursorStyle::IBeam | CursorStyle::IBeamCursorForVerticalLayout => (&IBEAM, IDC_IBEAM),
         CursorStyle::Crosshair => (&CROSS, IDC_CROSS),
         CursorStyle::PointingHand | CursorStyle::DragLink => (&HAND, IDC_HAND),
@@ -107,14 +113,23 @@ pub(crate) fn load_cursor(style: CursorStyle) -> Option<HCURSOR> {
         | CursorStyle::ResizeRight
         | CursorStyle::ResizeLeftRight
         | CursorStyle::ResizeColumn => (&SIZEWE, IDC_SIZEWE),
-        CursorStyle::ResizeUp
-        | CursorStyle::ResizeDown
-        | CursorStyle::ResizeUpDown
-        | CursorStyle::ResizeRow => (&SIZENS, IDC_SIZENS),
+        CursorStyle::ResizeUp | CursorStyle::ResizeDown | CursorStyle::ResizeUpDown => {
+            (&SIZENS, IDC_SIZENS)
+        }
         CursorStyle::ResizeUpLeftDownRight => (&SIZENWSE, IDC_SIZENWSE),
         CursorStyle::ResizeUpRightDownLeft => (&SIZENESW, IDC_SIZENESW),
         CursorStyle::OperationNotAllowed => (&NO, IDC_NO),
-        _ => (&ARROW, IDC_ARROW),
+        // BUBBLE: formes supplémentaires utilisées par le client TS.
+        CursorStyle::Move => (&SIZEALL, IDC_SIZEALL),
+        CursorStyle::Help => (&HELP, IDC_HELP),
+        CursorStyle::Wait => (&WAIT, IDC_WAIT),
+        _ => {
+            // BUBBLE: Chromium fournit les formes absentes des curseurs système.
+            if let Some(cursor) = crate::cursor_resource::load(style) {
+                return Some(cursor);
+            }
+            (&ARROW, IDC_ARROW)
+        }
     };
     Some(
         *(*lock.get_or_init(|| {

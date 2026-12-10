@@ -10,20 +10,37 @@ use anyhow::Result;
 use futures::channel::oneshot;
 use gpui::{
     Action, ActivityGuard, AnyWindowHandle, BackgroundExecutor, ClipboardEntry, ClipboardItem,
-    ClipboardReadError, ClipboardString, CursorStyle, DummyKeyboardMapper, ForegroundExecutor,
-    GestureTuning, Image, ImageFormat, Keymap, Menu, MenuItem, PathPromptOptions, Platform,
-    PlatformDisplay, PlatformGestures, PlatformKeyboardLayout, PlatformKeyboardMapper,
-    PlatformTextSystem, PlatformWindow, ScrollPhysics, Task, ThermalState, WindowAppearance,
-    WindowKind, WindowParams, popup::PopupNotSupportedError,
+    ClipboardReadError, ClipboardString, CursorImage, CursorImageKey, CursorStyle,
+    DummyKeyboardMapper, ForegroundExecutor, GestureTuning, Image, ImageFormat, Keymap, Menu,
+    MenuItem, PathPromptOptions, Platform, PlatformDisplay, PlatformGestures,
+    PlatformKeyboardLayout, PlatformKeyboardMapper, PlatformTextSystem, PlatformWindow,
+    ScrollPhysics, Task, ThermalState, WindowAppearance, WindowKind, WindowParams,
+    popup::PopupNotSupportedError,
 };
 use gpui_renderer_wgpu::{PreparedWebGraphics, WebBackendPreference, WgpuContext, wgpu};
 use std::{
     cell::{Cell, RefCell},
+    collections::HashMap,
     path::{Path, PathBuf},
     rc::Rc,
     sync::Arc,
 };
 use wasm_bindgen::prelude::*;
+
+// BUBBLE: keep the latest cursor for restoration after typing, including image URLs.
+enum CursorCss {
+    Standard(&'static str),
+    Image(Rc<str>),
+}
+
+impl CursorCss {
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Standard(css) => css,
+            Self::Image(css) => css,
+        }
+    }
+}
 
 /// Provides the GPUI platform implementation for web browsers.
 ///
@@ -43,7 +60,8 @@ pub struct WebPlatform {
     prepared_window: Rc<RefCell<Option<PreparedWebWindow>>>,
     window_lifecycle: Rc<Cell<WebWindowLifecycle>>,
     cursor_visible: Rc<Cell<bool>>,
-    last_cursor_css: Rc<Cell<&'static str>>,
+    last_cursor_css: Rc<RefCell<CursorCss>>,
+    cursor_images: RefCell<HashMap<CursorImageKey, Rc<str>>>,
     gestures: Rc<WebGestures>,
     _cursor_restore_listeners: Vec<EventListenerHandle>,
 }
@@ -183,7 +201,7 @@ impl WebPlatform {
             Rc::new(WebDisplay::new(browser_window.clone()));
 
         let cursor_visible = Rc::new(Cell::new(true));
-        let last_cursor_css = Rc::new(Cell::new("default"));
+        let last_cursor_css = Rc::new(RefCell::new(CursorCss::Standard("default")));
         let cursor_restore_listeners = cursor_restore_listeners(
             &browser_window,
             cursor_visible.clone(),
@@ -208,6 +226,7 @@ impl WebPlatform {
             window_lifecycle: Rc::new(Cell::new(WebWindowLifecycle::Available)),
             cursor_visible,
             last_cursor_css,
+            cursor_images: RefCell::new(HashMap::new()),
             gestures,
             _cursor_restore_listeners: cursor_restore_listeners,
         }
@@ -568,34 +587,28 @@ impl Platform for WebPlatform {
     }
 
     fn set_cursor_style(&self, style: CursorStyle) {
-        let css_cursor = match style {
-            CursorStyle::Arrow => "default",
-            CursorStyle::IBeam => "text",
-            CursorStyle::Crosshair => "crosshair",
-            CursorStyle::ClosedHand => "grabbing",
-            CursorStyle::OpenHand => "grab",
-            CursorStyle::PointingHand => "pointer",
-            CursorStyle::ResizeLeft | CursorStyle::ResizeRight | CursorStyle::ResizeLeftRight => {
-                "ew-resize"
-            }
-            CursorStyle::ResizeUp | CursorStyle::ResizeDown | CursorStyle::ResizeUpDown => {
-                "ns-resize"
-            }
-            CursorStyle::ResizeUpLeftDownRight => "nesw-resize",
-            CursorStyle::ResizeUpRightDownLeft => "nwse-resize",
-            CursorStyle::ResizeColumn => "col-resize",
-            CursorStyle::ResizeRow => "row-resize",
-            CursorStyle::IBeamCursorForVerticalLayout => "vertical-text",
-            CursorStyle::OperationNotAllowed => "not-allowed",
-            CursorStyle::DragLink => "alias",
-            CursorStyle::DragCopy => "copy",
-            CursorStyle::ContextualMenu => "context-menu",
-        };
+        // BUBBLE: le banc relève ce même mot-clé après résolution du style de la scène.
+        let css_cursor = style.css_keyword();
 
-        self.last_cursor_css.set(css_cursor);
+        *self.last_cursor_css.borrow_mut() = CursorCss::Standard(css_cursor);
         if self.cursor_visible.get() {
             set_body_cursor(&self.browser_window, css_cursor);
         }
+    }
+
+    fn set_cursor_image(&self, image: CursorImage, _: f32) {
+        let mut images = self.cursor_images.borrow_mut();
+        let css = images
+            .entry(image.key())
+            .or_insert_with(|| Rc::from(image.css()));
+        let mut last = self.last_cursor_css.borrow_mut();
+        if matches!(&*last, CursorCss::Image(previous) if Rc::ptr_eq(previous, css)) {
+            return;
+        }
+        if self.cursor_visible.get() {
+            set_body_cursor(&self.browser_window, css);
+        }
+        *last = CursorCss::Image(css.clone());
     }
 
     fn hide_cursor_until_mouse_moves(&self) {
@@ -787,7 +800,7 @@ fn log_clipboard_entry_error(mime_type: &str, error: &JsValue) {
 fn cursor_restore_listeners(
     browser_window: &web_sys::Window,
     cursor_visible: Rc<Cell<bool>>,
-    last_cursor_css: Rc<Cell<&'static str>>,
+    last_cursor_css: Rc<RefCell<CursorCss>>,
 ) -> Vec<EventListenerHandle> {
     let mut handles = Vec::new();
     let Some(document) = browser_window.document() else {
@@ -803,7 +816,7 @@ fn cursor_restore_listeners(
             event_name,
             move |_event: JsValue| {
                 if !cursor_visible.replace(true) {
-                    set_body_cursor(&browser_window, last_cursor_css.get());
+                    set_body_cursor(&browser_window, last_cursor_css.borrow().as_str());
                 }
             },
         ));
