@@ -64,6 +64,8 @@ and `docs/`. For what we merge, read [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Tests and benchmarks
 
+- Put `#[cfg(test)]` modules at the end of the file, after all non-test code,
+  not between the items they test.
 - When fixing a bug, write the regression test first and confirm it fails, then
   make the fix and confirm the test passes. Drive the real event sequence rather
   than calling the fixed function directly.
