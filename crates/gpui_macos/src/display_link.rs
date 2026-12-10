@@ -625,7 +625,8 @@ mod tests {
             return;
         }
         let mut renderer =
-            gpui_apple::metal_renderer::MetalRenderer::new(Default::default(), false, false).unwrap();
+            gpui_apple::metal_renderer::MetalRenderer::new(Default::default(), false, false)
+                .unwrap();
         renderer.update_drawable_size(gpui::size(gpui::DevicePixels(64), gpui::DevicePixels(64)));
         let layer = renderer.layer().expect("window renderer has a layer");
         // The link is never added to a run loop: attaching it to the layer is

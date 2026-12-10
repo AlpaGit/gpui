@@ -38,7 +38,11 @@ pub struct Renderer {
 }
 
 /// `use_display_p3` est sans effet : wgpu pose l'espace sRGB de sa configuration sur le layer.
-pub fn new_renderer(context: Context, transparent: bool, _use_display_p3: bool) -> Result<Renderer> {
+pub fn new_renderer(
+    context: Context,
+    transparent: bool,
+    _use_display_p3: bool,
+) -> Result<Renderer> {
     // Réveil de l'autorité de récupération sur le fil principal, même quand aucune fenêtre ne
     // dessine (toutes minimisées). Le même à chaque fenêtre : il remplace le précédent.
     gpui_wgpu::set_recovery_waker(|| {
