@@ -1784,6 +1784,18 @@ impl App {
         })
     }
 
+    /// BUBBLE: opens the window before returning, as `open_window` did before it became a task.
+    /// Bubble's windows (the game, desktop notifications, the tabs dock, benches) are built on a
+    /// handle they get at once. Not from inside an update of a window this opening could re-enter.
+    pub fn open_window_now<V: 'static + Render>(
+        &mut self,
+        options: crate::WindowOptions,
+        build_root_view: impl FnOnce(&mut Window, &mut App) -> Entity<V>,
+    ) -> anyhow::Result<WindowHandle<V>> {
+        anyhow::ensure!(!self.quitting, "app is quitting");
+        self.open_window_sync(options, build_root_view)
+    }
+
     /// Opens a window before returning, for tests that hold `&mut App` and need its handle at
     /// once. Applications use [`Self::open_window`], which opens it on the next turn of the loop.
     #[cfg(any(test, feature = "test-support"))]

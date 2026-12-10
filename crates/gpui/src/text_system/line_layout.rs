@@ -192,6 +192,16 @@ impl ShapedGlyphs {
     }
 }
 
+impl ShapedGlyphs {
+    /// BUBBLE: each glyph's byte index in the text with its position, which the caller may move
+    /// along the line: the glyphs keep their order in the text, which `ShapedGlyphs` tracks.
+    pub fn indexed_positions_mut(&mut self) -> impl Iterator<Item = (usize, &mut Point<Pixels>)> {
+        self.glyphs
+            .iter_mut()
+            .map(|glyph| (glyph.index, &mut glyph.position))
+    }
+}
+
 impl std::ops::Deref for ShapedGlyphs {
     type Target = [ShapedGlyph];
 
