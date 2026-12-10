@@ -14,6 +14,8 @@ pub struct KeyBinding {
     pub(crate) meta: Option<KeyBindingMetaIndex>,
     /// The json input string used when building the keybinding, if any
     pub(crate) action_input: Option<SharedString>,
+    // BUBBLE: closing a UI on repeat can immediately affect the UI underneath it.
+    pub(crate) repeat: bool,
 }
 
 impl Clone for KeyBinding {
@@ -24,6 +26,7 @@ impl Clone for KeyBinding {
             context_predicate: self.context_predicate.clone(),
             meta: self.meta,
             action_input: self.action_input.clone(),
+            repeat: self.repeat,
         }
     }
 }
@@ -94,7 +97,15 @@ impl KeyBinding {
             context_predicate,
             meta: None,
             action_input,
+            repeat: true,
         })
+    }
+
+    // BUBBLE: let individual bindings opt out of repeated key-down dispatch.
+    /// Suppress immediate dispatch of this binding when the final key-down is a repeat.
+    pub fn without_repeat(mut self) -> Self {
+        self.repeat = false;
+        self
     }
 
     /// Set the metadata for this binding.

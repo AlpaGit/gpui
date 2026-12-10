@@ -147,6 +147,8 @@ pub(crate) unsafe fn platform_input_from_native(
                 keystroke: parse_keystroke(native_event),
                 is_held: native_event.isARepeat(),
                 prefer_character_input: false,
+                // BUBBLE: le code matériel donne la position avant traduction du clavier.
+                number_row: gpui::number_row::from_macos_key_code(native_event.keyCode()),
             })),
             NSEventType::KeyUp => Some(PlatformInput::KeyUp(KeyUpEvent {
                 keystroke: parse_keystroke(native_event),

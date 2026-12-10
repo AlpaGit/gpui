@@ -2213,10 +2213,13 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                             }
                             state.compose_state = Some(compose);
                         }
+                        // BUBBLE: garder la position evdev de l’appui, répétition comprise.
+                        let number_row = gpui::number_row::from_evdev(key);
                         let input = PlatformInput::KeyDown(KeyDownEvent {
                             keystroke: keystroke.clone(),
                             is_held: false,
                             prefer_character_input: false,
+                            number_row,
                         });
 
                         state.repeat.current_id += 1;
@@ -2232,6 +2235,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                                     keystroke,
                                     is_held: true,
                                     prefer_character_input: false,
+                                    number_row,
                                 });
                                 let this = this.clone();
                                 move |event_timestamp, _metadata, _| {
@@ -2321,6 +2325,7 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WaylandClientStatePtr {
                             },
                             is_held: false,
                             prefer_character_input: false,
+                            number_row: None, // BUBBLE: l’IME ne fournit que du texte.
                         }));
                     } else {
                         window.handle_ime(ImeInput::InsertText(commit_text));

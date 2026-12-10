@@ -562,6 +562,7 @@ impl WebWindowInner {
             keystroke: keystroke.clone(),
             is_held: false,
             prefer_character_input: false,
+            number_row: None, // BUBBLE: événement issu de la saisie, sans touche physique.
         }));
         self.dispatch_input(PlatformInput::KeyUp(KeyUpEvent { keystroke }));
     }
@@ -754,10 +755,18 @@ impl WebWindowInner {
                 key_char: key_char.clone(),
             };
 
+            // BUBBLE: `code()` renvoie une chaîne possédée à la traversée JS/Wasm.
+            // `key` est déjà traduit et web-sys ne fournit pas de `code` emprunté.
+            let number_row = if event.is_trusted() {
+                gpui::number_row::from_dom_code(&event.code())
+            } else {
+                None
+            };
             let result = this.dispatch_input(PlatformInput::KeyDown(KeyDownEvent {
                 keystroke,
                 is_held,
                 prefer_character_input: false,
+                number_row,
             }));
 
             if let Some(result) = result {

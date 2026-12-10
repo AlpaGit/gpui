@@ -32,6 +32,11 @@ pub struct KeyDownEvent {
     /// Whether to prefer character input over keybindings for this keystroke.
     /// In some cases, like AltGr on Windows, modifiers are significant for character input.
     pub prefer_character_input: bool,
+
+    /// BUBBLE: indice physique de 0 à 11 dans l’ordre `Digit1` à `Digit0`,
+    /// `Minus`, `Equal` de `KeyboardEvent.code`, quelle que soit la disposition.
+    /// `None` pour le pavé numérique, les autres touches ou une position inconnue.
+    pub number_row: Option<u8>,
 }
 
 impl Sealed for KeyDownEvent {}
@@ -110,11 +115,11 @@ pub struct TouchId(pub u64);
 
 /// A raw touch event from the platform.
 ///
+/// BUBBLE: Expose contact boundaries before the map's gesture is recognized.
 ///
-/// Dispatch contract (core implementation pending): a touch is hit-tested
-/// once, at [`TouchPhase::Started`], occlusion-aware; all subsequent events
-/// for the same [`TouchId`] are delivered to the elements under the starting
-/// position, even after the touch moves outside them.
+/// Window listeners receive start, end and cancellation before gesture
+/// recognition. To own a gesture, record its starting hitbox and touch ID.
+/// Preventing the default on release cancels recognition of that gesture.
 #[derive(Clone, Debug, Default)]
 pub struct TouchEvent {
     /// Which touch this event belongs to.
@@ -137,6 +142,8 @@ pub struct TouchEvent {
 }
 
 impl Sealed for TouchEvent {}
+// BUBBLE: Dispatch raw contact boundaries through the window's pointer listeners.
+impl MouseEvent for TouchEvent {}
 impl InputEvent for TouchEvent {
     fn to_platform_input(self) -> PlatformInput {
         PlatformInput::Touch(self)

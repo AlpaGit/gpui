@@ -1158,9 +1158,14 @@ impl X11Client {
                 state.modifiers = modifiers;
                 state.pre_key_char_down.take();
                 let key_event_state = xkb_state_for_key_event(&state.xkb, event.state);
+                let code = event.detail.into();
+                // BUBBLE: le nom de position XKB permet aussi les numérotations hors evdev.
+                let number_row = key_event_state
+                    .get_keymap()
+                    .key_get_name(code)
+                    .and_then(gpui::number_row::from_xkb_name);
 
                 let keystroke = {
-                    let code = event.detail.into();
                     let mut keystroke = keystroke_from_xkb(&key_event_state, modifiers, code);
                     let keysym = key_event_state.key_get_one_sym(code);
 
@@ -1212,6 +1217,7 @@ impl X11Client {
                     keystroke,
                     is_held: false,
                     prefer_character_input: false,
+                    number_row,
                 }));
             }
             Event::KeyRelease(event) => {

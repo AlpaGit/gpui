@@ -116,11 +116,34 @@ impl ReusedSubtree {
 pub(crate) struct Replay {
     pub(crate) keystroke: Keystroke,
     pub(crate) bindings: SmallVec<[KeyBinding; 1]>,
+    pub(crate) number_row: Option<NumberRowPress>, // BUBBLE: position de l’appui rejoué.
+}
+
+// BUBBLE: les données physiques suivent leur touche sans participer à la keymap.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct NumberRowPress {
+    pub(crate) index: u8,
+    pub(crate) is_held: bool,
+}
+
+// BUBBLE: conserver la tranche de Keystroke pour la keymap et PendingInputStatus.
+#[derive(Default, Debug)]
+pub(crate) struct PendingKeystrokes {
+    keystrokes: SmallVec<[Keystroke; 1]>,
+    // Les indices suivent ceux de `keystrokes`. Le stockage en ligne couvre les séquences
+    // courtes ; une tranche empruntée ne survivrait pas jusqu’au rejeu.
+    number_rows: SmallVec<[Option<NumberRowPress>; 8]>,
+}
+
+impl PendingKeystrokes {
+    pub(crate) fn as_slice(&self) -> &[Keystroke] {
+        self.keystrokes.as_slice()
+    }
 }
 
 #[derive(Default, Debug)]
 pub(crate) struct DispatchResult {
-    pub(crate) pending: SmallVec<[Keystroke; 1]>,
+    pub(crate) pending: PendingKeystrokes,
     pub(crate) pending_has_binding: bool,
     pub(crate) bindings: SmallVec<[KeyBinding; 1]>,
     pub(crate) to_replay: SmallVec<[Replay; 1]>,
@@ -482,12 +505,16 @@ impl DispatchTree {
     ///   these should be replayed first.
     pub fn dispatch_key(
         &mut self,
-        mut input: SmallVec<[Keystroke; 1]>,
+        mut input: PendingKeystrokes,
         keystroke: Keystroke,
+        number_row: Option<NumberRowPress>,
         dispatch_path: &SmallVec<[DispatchNodeId; 32]>,
     ) -> DispatchResult {
-        input.push(keystroke.clone());
-        let (bindings, pending, context_stack) = self.bindings_for_input(&input, dispatch_path);
+        // BUBBLE: déplacer la touche et sa position ensemble, y compris lors d’un nouveau dispatch.
+        input.keystrokes.push(keystroke);
+        input.number_rows.push(number_row);
+        let (bindings, pending, context_stack) =
+            self.bindings_for_input(input.as_slice(), dispatch_path);
 
         if pending {
             return DispatchResult {
@@ -502,17 +529,19 @@ impl DispatchTree {
                 context_stack,
                 ..Default::default()
             };
-        } else if input.len() == 1 {
+        } else if input.as_slice().len() == 1 {
             return DispatchResult {
                 context_stack,
                 ..Default::default()
             };
         }
-        input.pop();
+        // INVARIANT: la touche courante vient d’être ajoutée à la fin de la séquence.
+        let keystroke = input.keystrokes.pop().expect("current keystroke");
+        input.number_rows.pop();
 
         let (suffix, mut to_replay) = self.replay_prefix(input, dispatch_path);
 
-        let mut result = self.dispatch_key(suffix, keystroke, dispatch_path);
+        let mut result = self.dispatch_key(suffix, keystroke, number_row, dispatch_path);
         to_replay.extend(result.to_replay);
         result.to_replay = to_replay;
         result
@@ -522,12 +551,12 @@ impl DispatchTree {
     /// flush_dispatch() converts any previously pending input to replay events.
     pub fn flush_dispatch(
         &mut self,
-        input: SmallVec<[Keystroke; 1]>,
+        input: PendingKeystrokes,
         dispatch_path: &SmallVec<[DispatchNodeId; 32]>,
     ) -> SmallVec<[Replay; 1]> {
         let (suffix, mut to_replay) = self.replay_prefix(input, dispatch_path);
 
-        if !suffix.is_empty() {
+        if !suffix.as_slice().is_empty() {
             to_replay.extend(self.flush_dispatch(suffix, dispatch_path))
         }
 
@@ -537,23 +566,27 @@ impl DispatchTree {
     /// Converts the longest prefix of input to a replay event and returns the rest.
     fn replay_prefix(
         &self,
-        mut input: SmallVec<[Keystroke; 1]>,
+        mut input: PendingKeystrokes,
         dispatch_path: &SmallVec<[DispatchNodeId; 32]>,
-    ) -> (SmallVec<[Keystroke; 1]>, SmallVec<[Replay; 1]>) {
+    ) -> (PendingKeystrokes, SmallVec<[Replay; 1]>) {
         let mut to_replay: SmallVec<[Replay; 1]> = Default::default();
-        for last in (0..input.len()).rev() {
-            let (bindings, _, _) = self.bindings_for_input(&input[0..=last], dispatch_path);
+        for last in (0..input.as_slice().len()).rev() {
+            let (bindings, _, _) =
+                self.bindings_for_input(&input.as_slice()[..=last], dispatch_path);
             if !bindings.is_empty() {
                 to_replay.push(Replay {
-                    keystroke: input.drain(0..=last).next_back().unwrap(),
+                    // INVARIANT: la plage contient la dernière touche du raccourci reconnu.
+                    keystroke: input.keystrokes.drain(..=last).next_back().unwrap(),
                     bindings,
+                    number_row: input.number_rows.drain(..=last).next_back().flatten(),
                 });
                 break;
             }
         }
         if to_replay.is_empty() {
             to_replay.push(Replay {
-                keystroke: input.remove(0),
+                keystroke: input.keystrokes.remove(0),
+                number_row: input.number_rows.remove(0),
                 ..Default::default()
             });
         }
@@ -622,7 +655,7 @@ impl DispatchTree {
 mod tests {
     use crate::{
         AppContext, DispatchResult, Element, ElementId, GlobalElementId, InspectorElementId,
-        Keystroke, LayoutId, Style,
+        Keystroke, LayoutId, NumberRowPress, PendingKeystrokes, Style,
     };
     use core::panic;
     use smallvec::SmallVec;
@@ -945,6 +978,7 @@ mod tests {
                     },
                     is_held: false,
                     prefer_character_input,
+                    number_row: None, // BUBBLE: événement de test synthétique.
                 }),
                 cx,
             )
@@ -955,6 +989,36 @@ mod tests {
         cx.simulate_modifiers_change(crate::Modifiers::control());
         cx.simulate_keystrokes("ctrl-b");
         cx.simulate_modifiers_change(crate::Modifiers::default());
+    }
+
+    // BUBBLE: verify that opting out leaves lower-priority bindings eligible on repeat.
+    #[crate::test]
+    fn non_repeating_binding_yields_to_a_repeating_binding(cx: &mut TestAppContext) {
+        let (cx, first_press, repeat) = setup_pending_input_test(
+            cx,
+            [
+                KeyBinding::new("escape", SecondaryTestAction, Some("Terminal")),
+                KeyBinding::new("escape", TestAction, Some("Terminal")).without_repeat(),
+            ],
+        );
+        let press = |cx: &mut VisualTestContext, is_held| {
+            cx.update(|window, cx| {
+                window.dispatch_event(
+                    PlatformInput::KeyDown(KeyDownEvent {
+                        keystroke: Keystroke::parse("escape").unwrap(),
+                        is_held,
+                        prefer_character_input: false,
+                        number_row: None, // BUBBLE: événement de test synthétique.
+                    }),
+                    cx,
+                );
+            });
+        };
+
+        press(cx, false);
+        assert_eq!((first_press.get(), repeat.get()), (1, 0));
+        press(cx, true);
+        assert_eq!((first_press.get(), repeat.get()), (1, 1));
     }
 
     #[test]
@@ -1108,20 +1172,25 @@ mod tests {
         type DispatchPath = SmallVec<[super::DispatchNodeId; 32]>;
         fn dispatch(
             tree: &mut DispatchTree,
-            pending: SmallVec<[Keystroke; 1]>,
+            pending: PendingKeystrokes,
             key: &'static str,
             path: &DispatchPath,
         ) -> DispatchResult {
-            tree.dispatch_key(pending, Keystroke::parse(key).unwrap(), path)
+            tree.dispatch_key(pending, Keystroke::parse(key).unwrap(), None, path)
         }
 
         let dispatch_path: DispatchPath = SmallVec::new();
-        let result = dispatch(&mut tree, SmallVec::new(), "ctrl-b", &dispatch_path);
-        assert_eq!(result.pending.len(), 1);
+        let result = dispatch(
+            &mut tree,
+            PendingKeystrokes::default(),
+            "ctrl-b",
+            &dispatch_path,
+        );
+        assert_eq!(result.pending.as_slice().len(), 1);
         assert!(!result.pending_has_binding);
 
         let result = dispatch(&mut tree, result.pending, "h", &dispatch_path);
-        assert_eq!(result.pending.len(), 0);
+        assert!(result.pending.as_slice().is_empty());
         assert_eq!(result.bindings.len(), 1);
         assert!(!result.pending_has_binding);
 
@@ -1130,10 +1199,59 @@ mod tests {
         tree.pop_node();
 
         let dispatch_path = tree.dispatch_path(node_id);
-        let result = dispatch(&mut tree, SmallVec::new(), "space", &dispatch_path);
+        let result = dispatch(
+            &mut tree,
+            PendingKeystrokes::default(),
+            "space",
+            &dispatch_path,
+        );
 
-        assert_eq!(result.pending.len(), 1);
+        assert_eq!(result.pending.as_slice().len(), 1);
         assert!(!result.pending_has_binding);
+    }
+
+    // BUBBLE: un préfixe reconnu et son suffixe rejouent leurs propres positions.
+    #[test]
+    fn replay_keeps_number_row_positions_with_their_keystrokes() {
+        let mut tree = test_dispatch_tree(vec![
+            KeyBinding::new("a 2", TestAction, None),
+            KeyBinding::new("a 2 & z", TestAction, None),
+        ]);
+        let path = SmallVec::new();
+        let mut pending = PendingKeystrokes::default();
+        for (key, position) in [("a", None), ("2", Some((1, true))), ("&", Some((0, false)))] {
+            let result = tree.dispatch_key(
+                pending,
+                Keystroke::parse(key).unwrap(),
+                position.map(|(index, is_held)| NumberRowPress { index, is_held }),
+                &path,
+            );
+            assert!(result.to_replay.is_empty());
+            pending = result.pending;
+        }
+
+        let replay = tree.flush_dispatch(pending, &path);
+        let [prefix, suffix] = replay.as_slice() else {
+            panic!("expected a matched prefix and a single fallback");
+        };
+        assert_eq!(prefix.bindings.len(), 1);
+        assert_eq!(prefix.keystroke.key, "2");
+        assert!(matches!(
+            prefix.number_row,
+            Some(NumberRowPress {
+                index: 1,
+                is_held: true
+            })
+        ));
+        assert!(suffix.bindings.is_empty());
+        assert_eq!(suffix.keystroke.key, "&");
+        assert!(matches!(
+            suffix.number_row,
+            Some(NumberRowPress {
+                index: 0,
+                is_held: false
+            })
+        ));
     }
 
     #[crate::test]
