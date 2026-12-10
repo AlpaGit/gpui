@@ -21,6 +21,8 @@ members = [
     "crates/refineable/derive_refineable",
     "crates/sum_tree",
 ]
+# BUBBLE: patched Taffy (`[patch.crates-io]` below), not a member.
+exclude = ["third_party/taffy"]
 
 [workspace.package]
 version = "0.3.0"
@@ -186,6 +188,12 @@ too_many_arguments = "allow"
 large_enum_variant = "allow"
 nonminimal_bool = "allow"
 
+
+# BUBBLE: Taffy 0.16.1 with min/max-clamped flex contributions and Blink's 1/64 px line
+# wrapping tolerance (`third_party/taffy`). Consumers mirror this patch: Cargo ignores the
+# `[patch]` of a dependency.
+[patch.crates-io]
+taffy = { path = "third_party/taffy" }
 
 [profile.dev]
 split-debuginfo = "unpacked"
