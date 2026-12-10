@@ -468,9 +468,13 @@ impl AppContext for VisualTestAppContext {
         app.read_window(window, read)
     }
 
-    fn background_spawn<R>(&self, future: impl Future<Output = R> + Send + 'static) -> Task<R>
+    // BUBBLE: `MaybeSend` (`Send` hors du WASM mono-fil).
+    fn background_spawn<R>(
+        &self,
+        future: impl Future<Output = R> + crate::MaybeSend + 'static,
+    ) -> Task<R>
     where
-        R: Send + 'static,
+        R: crate::MaybeSend + 'static,
     {
         self.background_executor.spawn(future)
     }

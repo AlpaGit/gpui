@@ -3493,7 +3493,9 @@ impl App {
     /// Removes an image from the sprite atlas on all windows.
     ///
     /// If the current window is being updated, it will be removed from `App.windows`, you can use `current_window` to specify the current window.
-    /// This is a no-op if the image is not in the sprite atlas.
+    ///
+    /// BUBBLE: plus sans effet quand l'image n'est pas dans l'atlas : chaque fenêtre hors de son
+    /// dessin est salie et se redessine ([`Window::drop_image`]).
     pub fn drop_image(&mut self, image: Arc<RenderImage>, current_window: Option<&mut Window>) {
         for window in self.windows.values_mut().flatten() {
             window.drop_image(image.clone()).log_err();
@@ -3738,9 +3740,13 @@ impl AppContext for App {
         Ok(read(view, self))
     }
 
-    fn background_spawn<R>(&self, future: impl Future<Output = R> + Send + 'static) -> Task<R>
+    // BUBBLE: `MaybeSend` (`Send` hors du WASM mono-fil).
+    fn background_spawn<R>(
+        &self,
+        future: impl Future<Output = R> + crate::MaybeSend + 'static,
+    ) -> Task<R>
     where
-        R: Send + 'static,
+        R: crate::MaybeSend + 'static,
     {
         self.background_executor.spawn(future)
     }

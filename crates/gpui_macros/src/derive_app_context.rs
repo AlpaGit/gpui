@@ -99,9 +99,10 @@ pub fn derive_app_context(input: TokenStream) -> TokenStream {
                 self.#app_variable.read_window(window, read)
             }
 
-            fn background_spawn<R>(&self, future: impl std::future::Future<Output = R> + Send + 'static) -> ::gpui::Task<R>
+            // BUBBLE: `MaybeSend`, comme `AppContext::background_spawn`.
+            fn background_spawn<R>(&self, future: impl std::future::Future<Output = R> + ::gpui::MaybeSend + 'static) -> ::gpui::Task<R>
             where
-                R: Send + 'static,
+                R: ::gpui::MaybeSend + 'static,
             {
                 self.#app_variable.background_spawn(future)
             }

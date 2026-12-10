@@ -1,11 +1,28 @@
+// BUBBLE: diagnostic et confinement des paniques de fond, partagés entre les dispatchers.
+mod background_panic;
 mod clock;
 mod executor;
 mod test_scheduler;
 #[cfg(test)]
 mod tests;
 
+pub use background_panic::{run_background_runnable, set_background_panic_handler};
 pub use clock::*;
 pub use executor::*;
+
+/// BUBBLE: borne des travaux de fond. `Send` sur toutes les cibles qui ont des fils (bureau, WASM
+/// avec `atomics`) ; dans le WASM mono-fil, le fond est l'unique fil du navigateur et rien ne
+/// change de fil : la borne tombe, les futures non `Send` du web (objets JS, `Rc`) y passent.
+#[cfg(not(all(target_family = "wasm", not(target_feature = "atomics"))))]
+pub trait MaybeSend: Send {}
+#[cfg(not(all(target_family = "wasm", not(target_feature = "atomics"))))]
+impl<T: Send + ?Sized> MaybeSend for T {}
+
+/// BUBBLE: voir la variante des cibles à fils.
+#[cfg(all(target_family = "wasm", not(target_feature = "atomics")))]
+pub trait MaybeSend {}
+#[cfg(all(target_family = "wasm", not(target_feature = "atomics")))]
+impl<T: ?Sized> MaybeSend for T {}
 pub use test_scheduler::*;
 
 static TEST_SCHEDULER_CREATED: std::sync::atomic::AtomicBool =

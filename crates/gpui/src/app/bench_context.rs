@@ -1297,9 +1297,13 @@ impl AppContext for BenchAppContext<'_, '_> {
         app.read_window(window, read)
     }
 
-    fn background_spawn<R>(&self, future: impl Future<Output = R> + Send + 'static) -> Task<R>
+    // BUBBLE: `MaybeSend` (`Send` hors du WASM mono-fil).
+    fn background_spawn<R>(
+        &self,
+        future: impl Future<Output = R> + crate::MaybeSend + 'static,
+    ) -> Task<R>
     where
-        R: Send + 'static,
+        R: crate::MaybeSend + 'static,
     {
         self.background_executor.spawn(future)
     }
@@ -1445,9 +1449,13 @@ impl AppContext for BenchWindowContext<'_, '_> {
         self.cx.read_window(window, read)
     }
 
-    fn background_spawn<R>(&self, future: impl Future<Output = R> + Send + 'static) -> Task<R>
+    // BUBBLE: `MaybeSend` (`Send` hors du WASM mono-fil).
+    fn background_spawn<R>(
+        &self,
+        future: impl Future<Output = R> + crate::MaybeSend + 'static,
+    ) -> Task<R>
     where
-        R: Send + 'static,
+        R: crate::MaybeSend + 'static,
     {
         self.cx.background_spawn(future)
     }

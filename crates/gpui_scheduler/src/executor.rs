@@ -1,4 +1,6 @@
-use crate::{Instant, Priority, RunnableMeta, Scheduler, SessionId, Timer};
+#[cfg(all(target_family = "wasm", not(target_feature = "atomics")))]
+use crate::SpawnTime;
+use crate::{Instant, MaybeSend, Priority, RunnableMeta, Scheduler, SessionId, Timer};
 use async_task::Runnable;
 use std::{
     any::Any,
@@ -262,17 +264,48 @@ impl BackgroundExecutor {
         Self { scheduler }
     }
 
+    // BUBBLE: `MaybeSend` : `Send` partout, sauf dans le WASM mono-fil où le fond est le fil du
+    // navigateur (voir [`MaybeSend`]).
     #[track_caller]
     pub fn spawn<F>(&self, future: F) -> Task<F::Output>
     where
-        F: Future + Send + 'static,
-        F::Output: Send + 'static,
+        F: Future + MaybeSend + 'static,
+        F::Output: MaybeSend + 'static,
     {
         self.spawn_with_priority(Priority::default(), future)
     }
 
     #[track_caller]
     pub fn spawn_with_priority<F>(&self, priority: Priority, future: F) -> Task<F::Output>
+    where
+        F: Future + MaybeSend + 'static,
+        F::Output: MaybeSend + 'static,
+    {
+        // BUBBLE: décider de la fermeture avant qu'un échec ne réveille l'attente sur l'UI.
+        let guarded =
+            crate::background_panic::guard(future, Location::caller(), None::<fn() -> F::Output>);
+        self.spawn_background(priority, guarded)
+    }
+
+    /// BUBBLE: pour un travail dont l'échec laisse ses consommateurs dans un état cohérent.
+    /// La valeur de repli est produite sur le fil de fond après le rapport de panique.
+    #[track_caller]
+    pub fn spawn_recoverable<F>(
+        &self,
+        future: F,
+        on_panic: impl FnOnce() -> F::Output + MaybeSend + 'static,
+    ) -> Task<F::Output>
+    where
+        F: Future + MaybeSend + 'static,
+        F::Output: MaybeSend + 'static,
+    {
+        let guarded = crate::background_panic::guard(future, Location::caller(), Some(on_panic));
+        self.spawn_background(Priority::default(), guarded)
+    }
+
+    #[cfg(not(all(target_family = "wasm", not(target_feature = "atomics"))))]
+    #[track_caller]
+    fn spawn_background<F>(&self, priority: Priority, future: F) -> Task<F::Output>
     where
         F: Future + Send + 'static,
         F::Output: Send + 'static,
@@ -289,6 +322,30 @@ impl BackgroundExecutor {
         Task(TaskState::Spawned(task))
     }
 
+    /// BUBBLE: WASM mono-fil (sans `atomics`) : le fond tourne sur l'unique fil du navigateur, par
+    /// le même ordonnanceur ; une future non `Send` (objet JS, `Rc`) s'y planifie, vérifiée par fil
+    /// comme une tâche locale.
+    #[cfg(all(target_family = "wasm", not(target_feature = "atomics")))]
+    #[track_caller]
+    fn spawn_background<F>(&self, priority: Priority, future: F) -> Task<F::Output>
+    where
+        F: Future + 'static,
+        F::Output: 'static,
+    {
+        let schedule = self.schedule_with_priority(priority);
+        let location = Location::caller();
+        let (runnable, task) = spawn_local_with_source_location(
+            future,
+            schedule,
+            RunnableMeta {
+                location,
+                spawned: SpawnTime(Instant::now()),
+            },
+        );
+        runnable.schedule();
+        Task(TaskState::Spawned(task))
+    }
+
     /// Spawns a future on a dedicated realtime thread for audio processing.
     #[track_caller]
     pub fn spawn_realtime<F>(&self, future: F) -> Task<F::Output>
@@ -301,7 +358,8 @@ impl BackgroundExecutor {
 
         self.scheduler.spawn_realtime(Box::new(move || {
             while let Ok(runnable) = rx.recv() {
-                runnable.run();
+                // BUBBLE: même frontière que le pool général.
+                crate::run_background_runnable(runnable);
             }
         }));
 
@@ -311,7 +369,9 @@ impl BackgroundExecutor {
                 spawned: crate::SpawnTime(Instant::now()),
             })
             .spawn(
-                move |_| future,
+                move |_| {
+                    crate::background_panic::guard(future, location, None::<fn() -> F::Output>)
+                },
                 move |runnable| {
                     let _ = tx.send(runnable);
                 },

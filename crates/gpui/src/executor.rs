@@ -10,8 +10,11 @@ use std::{future::Future, marker::PhantomData, rc::Rc, sync::Arc, time::Duration
 use std::{mem, pin::Pin};
 
 pub use gpui_scheduler::{
-    DedicatedExecutor, FallibleTask, LocalExecutor as SchedulerLocalExecutor, Priority, Task,
+    DedicatedExecutor, FallibleTask, LocalExecutor as SchedulerLocalExecutor, MaybeSend, Priority,
+    Task,
 };
+// BUBBLE: l'application fournit son rapporteur au fork.
+pub use gpui_scheduler::set_background_panic_handler;
 
 /// A pointer to the executor that is currently running,
 /// for spawning background tasks.
@@ -82,7 +85,37 @@ where
     }
 }
 
+/// BUBBLE: efface le type d'une future de fond (moins de code instancié par appelant), `Send` ou
+/// non selon la cible (voir [`MaybeSend`]).
+#[cfg(not(all(target_family = "wasm", not(target_feature = "atomics"))))]
+fn boxed<R>(
+    future: impl Future<Output = R> + Send + 'static,
+) -> futures::future::BoxFuture<'static, R> {
+    future.boxed()
+}
+
+#[cfg(all(target_family = "wasm", not(target_feature = "atomics")))]
+fn boxed<R>(
+    future: impl Future<Output = R> + 'static,
+) -> futures::future::LocalBoxFuture<'static, R> {
+    future.boxed_local()
+}
+
 impl BackgroundExecutor {
+    /// BUBBLE: exécute un travail isolé dont la panique se traite comme un échec ordinaire.
+    #[track_caller]
+    pub fn spawn_recoverable<R>(
+        &self,
+        future: impl Future<Output = R> + MaybeSend + 'static,
+        on_panic: impl FnOnce() -> R + MaybeSend + 'static,
+    ) -> Task<R>
+    where
+        R: MaybeSend + 'static,
+    {
+        // Comme spawn, effacer le type de la future limite le code instancié par appelant.
+        self.inner.spawn_recoverable(boxed(future), on_panic)
+    }
+
     /// Creates a new BackgroundExecutor from the given PlatformDispatcher.
     pub fn new(dispatcher: Arc<dyn PlatformDispatcher>) -> Self {
         #[cfg(any(test, feature = "test-support"))]
@@ -116,12 +149,14 @@ impl BackgroundExecutor {
     }
 
     /// Enqueues the given future to be run to completion on a background thread.
+    ///
+    /// BUBBLE: `MaybeSend` (`Send` hors du WASM mono-fil, où le fond est le fil du navigateur).
     #[track_caller]
-    pub fn spawn<R>(&self, future: impl Future<Output = R> + Send + 'static) -> Task<R>
+    pub fn spawn<R>(&self, future: impl Future<Output = R> + MaybeSend + 'static) -> Task<R>
     where
-        R: Send + 'static,
+        R: MaybeSend + 'static,
     {
-        self.spawn_with_priority(Priority::default(), future.boxed())
+        self.spawn_with_priority(Priority::default(), boxed(future))
     }
 
     /// Enqueues the given future to be run to completion on a background thread with the given priority.
@@ -132,16 +167,17 @@ impl BackgroundExecutor {
     pub fn spawn_with_priority<R>(
         &self,
         priority: Priority,
-        future: impl Future<Output = R> + Send + 'static,
+        future: impl Future<Output = R> + MaybeSend + 'static,
     ) -> Task<R>
     where
-        R: Send + 'static,
+        R: MaybeSend + 'static,
     {
+        // BUBBLE: pas de fil temps réel dans le WASM mono-fil ; la file ordinaire le remplace.
+        #[cfg(not(all(target_family = "wasm", not(target_feature = "atomics"))))]
         if priority == Priority::RealtimeAudio {
-            self.inner.spawn_realtime(future)
-        } else {
-            self.inner.spawn_with_priority(priority, future)
+            return self.inner.spawn_realtime(future);
         }
+        self.inner.spawn_with_priority(priority, future)
     }
 
     /// Runs background tasks that may borrow from their environment and waits for all of them to complete.
