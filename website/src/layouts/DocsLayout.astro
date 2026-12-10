@@ -1,8 +1,10 @@
 ---
 import type { MarkdownHeading } from "astro";
+import ChapterList from "@/components/docs/ChapterList.astro";
 import DocsNav from "@/components/docs/DocsNav.astro";
 import PageOutline from "@/components/docs/PageOutline.astro";
 import Eyebrow from "@/components/Eyebrow.astro";
+import MobileMenu from "@/components/MobileMenu.astro";
 import SiteFooter from "@/components/SiteFooter.astro";
 import BaseLayout from "./BaseLayout.astro";
 
@@ -19,14 +21,41 @@ const { title, description, source, outline = [] } = Astro.props;
 <BaseLayout {title} {description}>
   <div
     class:list={[
-      "mx-auto grid min-h-dvh max-w-[84rem] border-x lg:grid-cols-[15rem_minmax(0,1fr)]",
+      "mx-auto grid min-h-dvh max-w-[84rem] grid-rows-[auto_1fr] border-x lg:grid-cols-[15rem_minmax(0,1fr)] lg:grid-rows-none",
       outline.length > 0 && "xl:grid-cols-[15rem_minmax(0,1fr)_13rem]",
     ]}
   >
     <DocsNav />
-    <div class="flex min-w-0 flex-col [&>main]:flex-1">
-      <slot />
-      <SiteFooter {source} />
+    <div class="flex min-w-0 flex-col">
+      <div
+        class:list={[
+          "border-b",
+          outline.length > 0
+            ? "flex items-start lg:mt-11 lg:block xl:hidden"
+            : "lg:hidden",
+        ]}
+      >
+        <MobileMenu label="Chapters" until="lg" class="min-w-0">
+          <ChapterList />
+        </MobileMenu>
+        {
+          outline.length > 0 && (
+            <>
+              <span
+                aria-hidden="true"
+                class="mt-4 h-3 shrink-0 border-l lg:hidden"
+              />
+              <MobileMenu label="On this page" until="xl" class="min-w-0">
+                <PageOutline headings={outline} />
+              </MobileMenu>
+            </>
+          )
+        }
+      </div>
+      <div class="flex flex-1 flex-col [&>main]:flex-1">
+        <slot />
+        <SiteFooter {source} />
+      </div>
     </div>
     {
       outline.length > 0 && (

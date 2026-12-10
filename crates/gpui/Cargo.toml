@@ -25,6 +25,7 @@ test-support = [
     "wayland",
     "x11",
     "proptest",
+    "dep:env_logger",
     "dep:futures-concurrency",
     "dep:postage",
     "dep:web-time",
@@ -71,12 +72,14 @@ bitflags.workspace = true
 bench_metrics = { workspace = true, optional = true }
 criterion = { workspace = true, optional = true }
 derive_more = { workspace = true, features = ["add", "add_assign", "mul", "mul_assign", "not"] }
+env_logger = { workspace = true, optional = true }
 etagere.workspace = true
 futures.workspace = true
 futures-concurrency = { workspace = true, optional = true }
 gpui_macros.workspace = true
 gpui_shared_string.workspace = true
 http_client.workspace = true
+icu_properties.workspace = true
 icu_segmenter.workspace = true
 image.workspace = true
 inventory.workspace = true
@@ -91,7 +94,6 @@ proptest = { workspace = true, optional = true }
 profiling.workspace = true
 rand = { workspace = true, features = ["small_rng", "thread_rng"] }
 raw-window-handle.workspace = true
-regex = { workspace = true, default-features = true }
 refineable.workspace = true
 gpui_scheduler.workspace = true
 resvg.workspace = true

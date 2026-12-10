@@ -92,7 +92,11 @@ export default function MobileDrawer({
         {!iconOnly && label}
         <svg
           viewBox="0 0 16 16"
-          className={iconOnly ? "size-5" : "size-4"}
+          className={
+            iconOnly
+              ? "size-5"
+              : "size-4 text-neutral-500 dark:text-neutral-400"
+          }
           fill="none"
           stroke="currentColor"
           strokeWidth="1.5"
@@ -111,20 +115,21 @@ export default function MobileDrawer({
             className="flex max-h-[85dvh] w-full max-w-xl translate-y-[var(--drawer-swipe-movement-y,0px)] flex-col rounded-t-xl border border-b-0 bg-neutral-100 shadow-xl outline-none motion-safe:transition-transform motion-safe:duration-200 motion-safe:data-starting-style:translate-y-full motion-safe:data-ending-style:translate-y-full data-swiping:duration-0 dark:bg-neutral-900"
           >
             <Drawer.Title className="sr-only">{label}</Drawer.Title>
-            <div aria-hidden="true" className="shrink-0 touch-none py-2">
-              <div className="mx-auto h-1 w-8 rounded-full bg-neutral-300 dark:bg-neutral-600" />
-            </div>
+            <Drawer.Close
+              aria-label="Close"
+              className="grid min-h-6 shrink-0 cursor-pointer touch-none place-items-center"
+            >
+              <span
+                aria-hidden="true"
+                className="h-1 w-8 rounded-full bg-neutral-300 dark:bg-neutral-600"
+              />
+            </Drawer.Close>
             <Drawer.Content
               onClick={followLink}
-              className="min-h-0 overflow-y-auto overscroll-contain [&_nav_a]:min-h-10 [&_nav_a]:content-center"
+              className="min-h-0 overflow-y-auto overscroll-contain pb-[env(safe-area-inset-bottom)] [&_nav_a]:min-h-10 [&_nav_a]:content-center"
             >
               {children}
             </Drawer.Content>
-            <div className="shrink-0 px-4 pb-[max(1rem,env(safe-area-inset-bottom))]">
-              <Drawer.Close className="min-h-11 w-full cursor-pointer rounded border bg-white/50 px-4 text-sm hover:bg-neutral-200 dark:bg-neutral-950 dark:hover:bg-neutral-800">
-                Close
-              </Drawer.Close>
-            </div>
           </Drawer.Popup>
         </Drawer.Viewport>
       </Drawer.Portal>

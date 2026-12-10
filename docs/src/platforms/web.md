@@ -14,9 +14,13 @@ Install [rustup](https://rustup.rs/) and [Trunk](https://trunk-rs.github.io/trun
 these commands from the GPUI repository root:
 
 ```sh
+script/sync-lockfile crates/gpui_platform_web/examples/hello_web
 cd crates/gpui_platform_web/examples/hello_web
 trunk serve
 ```
+
+The gallery is its own Cargo workspace. `script/sync-lockfile` gives it the
+dependency versions pinned in the repository's `Cargo.lock`.
 
 Open the [local gallery](http://localhost:8080/) and choose **Hello world**.
 Trunk rebuilds the example and reloads the page when you edit its source.

@@ -1,8 +1,6 @@
 ---
 import type { MarkdownHeading } from "astro";
-import PageOutline from "@/components/docs/PageOutline.astro";
 import Markdown from "@/components/Markdown.astro";
-import MobileMenu from "@/components/MobileMenu.astro";
 import DocsLayout from "./DocsLayout.astro";
 
 interface Props {
@@ -17,14 +15,11 @@ const outline = headings.filter(({ depth }) => depth === 2 || depth === 3);
 
 <DocsLayout title={`${title} — GPUI Docs`} {description} {source} {outline}>
   <main id="main-content" tabindex="-1" class="min-w-0">
-    <div aria-hidden="true" class="box-content hidden h-5 py-3 lg:block"></div>
-    {
-      outline.length > 0 && (
-        <MobileMenu label="On this page" until="xl" class="border-b">
-          <PageOutline headings={outline} />
-        </MobileMenu>
-      )
-    }
+    <div
+      aria-hidden="true"
+      class:list={["hidden h-11", outline.length > 0 ? "xl:block" : "lg:block"]}
+    >
+    </div>
     <div class="mx-auto max-w-[46rem] px-5 pt-10 pb-16 sm:px-8 lg:pt-14">
       <article class="min-w-0" data-pagefind-body>
         <Markdown>

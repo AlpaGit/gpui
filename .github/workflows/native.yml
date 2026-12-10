@@ -55,8 +55,11 @@ jobs:
         name: Run workspace tests
         # `test-support` doesn't compile in entity leak tracking, so without
         # this, leak assertions outside gpui's own unit tests check nothing.
+        # `#[gpui::test]` installs a logger filtered by `RUST_LOG`, and nextest
+        # prints a test's captured output only when it fails.
         env:
           GPUI_LEAK_DETECTION: '1'
+          RUST_LOG: info
         run: cargo nextest run --locked --workspace --no-fail-fast --no-tests=warn
       - &cache_stats
         name: Show sccache statistics

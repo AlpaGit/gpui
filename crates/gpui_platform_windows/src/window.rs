@@ -21,7 +21,8 @@ use windows::{
         Graphics::Dwm::*,
         Graphics::Gdi::*,
         System::{
-            Com::*, Diagnostics::Debug::MessageBeep, LibraryLoader::*, Ole::*, SystemServices::*,
+            Com::*, Diagnostics::Debug::MessageBeep, LibraryLoader::*, Memory::*, Ole::*,
+            SystemServices::*,
         },
         UI::{Controls::*, HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
     },
@@ -66,6 +67,7 @@ pub struct WindowsWindowState {
     pub last_reported_modifiers: Cell<Option<Modifiers>>,
     pub last_reported_capslock: Cell<Option<Capslock>>,
     pub hovered: Cell<bool>,
+    pub mouse_tracking: Cell<bool>,
     pub last_visibility: Cell<Option<WindowVisibility>>,
     pub direct_manipulation: DirectManipulationHandler,
 
@@ -96,6 +98,9 @@ pub struct WindowsWindowState {
     /// BUBBLE: state of the Win32 modal move and resize loop (`size_move.rs`), a `Copy` scalar
     /// in a `Cell` that re-entrant messages can update.
     pub(crate) size_move: Cell<SizeMoveState>,
+    /// The `CF_HDROP` data of a drag that `start_external_drag` accepted, waiting for
+    /// `WM_GPUI_START_EXTERNAL_DRAG` to start the OS drag outside of GPUI's update.
+    pub(crate) pending_external_drag: RefCell<Option<Owned<HGLOBAL>>>,
 }
 
 pub(crate) struct WindowsWindowInner {
@@ -185,6 +190,7 @@ impl WindowsWindowState {
             last_reported_modifiers: Cell::new(last_reported_modifiers),
             last_reported_capslock: Cell::new(last_reported_capslock),
             hovered: Cell::new(hovered),
+            mouse_tracking: Cell::new(false),
             last_visibility: Cell::new(None),
             renderer: RefCell::new(renderer),
             force_render_pending: Cell::new(false),
@@ -201,6 +207,7 @@ impl WindowsWindowState {
             a11y: RefCell::new(None),
             mouse_position: Cell::new(Point::default()),
             size_move: Cell::new(SizeMoveState::default()),
+            pending_external_drag: RefCell::new(None),
         })
     }
 
@@ -332,8 +339,7 @@ impl WindowsWindowInner {
                         let (window_bounds, _) = this.state.calculate_window_bounds();
                         this.state.fullscreen_restore_bounds.set(window_bounds);
 
-                        let style =
-                            WINDOW_STYLE(unsafe { get_window_long(this.hwnd, GWL_STYLE) } as _);
+                        let style = WINDOW_STYLE(get_window_long(this.hwnd, GWL_STYLE) as _);
                         let mut rc = RECT::default();
                         unsafe { GetWindowRect(this.hwnd, &mut rc) }
                             .context("failed to get window rect")
@@ -1178,6 +1184,39 @@ impl PlatformWindow for WindowsWindow {
             .update_ime_position(self.inner.hwnd, caret_position);
     }
 
+    fn can_start_external_drag(&self) -> bool {
+        true
+    }
+
+    fn start_external_drag(&self, payload: &ExternalDragPayload) -> bool {
+        let ExternalDragPayload::Files(paths) = payload;
+        // Encode the paths now so a payload with nothing draggable declines the drag
+        // instead of handing GPUI's drag to an OS drag that never starts.
+        let global = match drop_files_global(paths) {
+            Ok(global) => global,
+            Err(error) => {
+                log::warn!("start_external_drag declined: {error:#}");
+                return false;
+            }
+        };
+        self.state.pending_external_drag.replace(Some(global));
+        // SAFETY: `self.hwnd` is this window's handle, and the message carries no pointers.
+        let posted = unsafe {
+            PostMessageW(
+                Some(self.hwnd),
+                WM_GPUI_START_EXTERNAL_DRAG,
+                WPARAM(self.validation_number),
+                LPARAM(0),
+            )
+        }
+        .log_err()
+        .is_some();
+        if !posted {
+            self.state.pending_external_drag.take();
+        }
+        posted
+    }
+
     fn play_system_bell(&self) {
         // MB_OK: The sound specified as the Windows Default Beep sound.
         let _ = unsafe { MessageBeep(MB_OK) };
@@ -1392,6 +1431,84 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
     }
 }
 
+/// Runs the OS drag loop for `global`, the `CF_HDROP` data built by [`drop_files_global`].
+pub(crate) fn start_file_drag(hwnd: HWND, global: Owned<HGLOBAL>) -> Result<DROPEFFECT> {
+    // SAFETY: `hwnd` is the source window's handle. `format` and `medium` describe `global`,
+    // a valid moveable global holding `CF_HDROP` data, and both outlive the `SetData` call.
+    // With `fRelease` set, a successful `SetData` takes ownership of `global`, so it is
+    // forgotten rather than freed; on failure `?` returns and `global` frees it. The data
+    // object keeps the data alive for as long as drop targets can query it.
+    unsafe {
+        let data_object: IDataObject = SHCreateDataObject(None, None, None::<&IDataObject>)?;
+        let format = FORMATETC {
+            cfFormat: CF_HDROP.0,
+            ptd: std::ptr::null_mut(),
+            dwAspect: DVASPECT_CONTENT.0,
+            lindex: -1,
+            tymed: TYMED_HGLOBAL.0 as _,
+        };
+        let medium = STGMEDIUM {
+            tymed: TYMED_HGLOBAL.0 as _,
+            u: STGMEDIUM_0 { hGlobal: *global },
+            pUnkForRelease: std::mem::ManuallyDrop::new(None),
+        };
+        data_object.SetData(&format, &medium, true)?;
+        // `SetData` took ownership of the handle and frees it when the data object is released.
+        // Dropping `global` would free it while drop targets can still read it.
+        std::mem::forget(global);
+        Ok(SHDoDragDrop(
+            Some(hwnd),
+            &data_object,
+            None::<&IDropSource>,
+            DROPEFFECT_COPY,
+        )?)
+    }
+}
+
+fn drop_files_global(paths: &FileDragPaths) -> Result<Owned<HGLOBAL>> {
+    use std::os::windows::ffi::OsStrExt as _;
+
+    let mut wide = Vec::<u16>::new();
+    for (path, _) in paths.entries() {
+        let start = wide.len();
+        wide.extend(path.as_os_str().encode_wide());
+        if wide[start..].contains(&0) {
+            log::warn!("start_external_drag skipped path containing a nul character");
+            wide.truncate(start);
+            continue;
+        }
+        wide.push(0);
+    }
+    anyhow::ensure!(!wide.is_empty(), "no paths to drag");
+    wide.push(0);
+
+    let header_size = std::mem::size_of::<DROPFILES>();
+    // SAFETY: The allocation holds the `DROPFILES` header followed by `wide`, and both writes
+    // stay within it. `GlobalLock` returns memory aligned for any type, and the header size
+    // keeps the path list `u16`-aligned. `global` frees the memory on the error path.
+    unsafe {
+        let global = Owned::new(GlobalAlloc(
+            GMEM_MOVEABLE,
+            header_size + std::mem::size_of_val(wide.as_slice()),
+        )?);
+        let ptr = GlobalLock(*global);
+        anyhow::ensure!(!ptr.is_null(), "GlobalLock returned null");
+        ptr.cast::<DROPFILES>().write(DROPFILES {
+            pFiles: header_size as u32,
+            pt: POINT::default(),
+            fNC: false.into(),
+            fWide: true.into(),
+        });
+        std::ptr::copy_nonoverlapping(
+            wide.as_ptr(),
+            ptr.cast::<u8>().add(header_size).cast::<u16>(),
+            wide.len(),
+        );
+        GlobalUnlock(*global).ok();
+        Ok(global)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct ClickState {
     button: Cell<MouseButton>,
@@ -1492,6 +1609,11 @@ type Color = (u8, u8, u8, u8);
 pub(crate) struct WindowBorderOffset {
     pub(crate) width_offset: Cell<i32>,
     pub(crate) height_offset: Cell<i32>,
+    /// Distance from the window rect's top-left corner to the client area's, in device pixels.
+    /// The frame is not always split evenly: windows without a system title bar keep the client
+    /// top at the window top (see `handle_calc_client_size`), so all of `height_offset` is below.
+    pub(crate) left_offset: Cell<i32>,
+    pub(crate) top_offset: Cell<i32>,
 }
 
 impl WindowBorderOffset {
@@ -1510,7 +1632,23 @@ impl WindowBorderOffset {
             .set((window_rect.right - window_rect.left) - (client_rect.right - client_rect.left));
         self.height_offset
             .set((window_rect.bottom - window_rect.top) - (client_rect.bottom - client_rect.top));
+        let mut client_origin = POINT::default();
+        if unsafe { ClientToScreen(hwnd, &mut client_origin) }.as_bool() {
+            self.left_offset.set(client_origin.x - window_rect.left);
+            self.top_offset.set(client_origin.y - window_rect.top);
+        } else {
+            self.left_offset.set(self.width_offset.get() / 2);
+            self.top_offset.set(self.height_offset.get() / 2);
+        }
         Ok(())
+    }
+
+    /// Frame thickness on the left, top, right and bottom, in device pixels.
+    fn sides(&self) -> (i32, i32, i32, i32) {
+        let (width, height) = (self.width_offset.get(), self.height_offset.get());
+        let left = self.left_offset.get().clamp(0, width.max(0));
+        let top = self.top_offset.get().clamp(0, height.max(0));
+        (left, top, width - left, height - top)
     }
 }
 
@@ -1575,7 +1713,7 @@ unsafe fn dispatch_window_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         };
     }
 
-    let ptr = unsafe { get_window_long(hwnd, GWLP_USERDATA) } as *mut Weak<WindowsWindowInner>;
+    let ptr = get_window_long(hwnd, GWLP_USERDATA) as *mut Weak<WindowsWindowInner>;
     if ptr.is_null() {
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     }
@@ -1602,7 +1740,7 @@ pub(crate) fn window_from_hwnd(hwnd: HWND) -> Option<Rc<WindowsWindowInner>> {
         return None;
     }
 
-    let ptr = unsafe { get_window_long(hwnd, GWLP_USERDATA) } as *mut Weak<WindowsWindowInner>;
+    let ptr = get_window_long(hwnd, GWLP_USERDATA) as *mut Weak<WindowsWindowInner>;
     if !ptr.is_null() {
         let inner = unsafe { &*ptr };
         inner.upgrade()
@@ -1653,10 +1791,7 @@ fn calculate_window_rect(bounds: Bounds<DevicePixels>, border_offset: &WindowBor
         right: bounds.right().0,
         bottom: bounds.bottom().0,
     };
-    let left_offset = border_offset.width_offset.get() / 2;
-    let top_offset = border_offset.height_offset.get() / 2;
-    let right_offset = border_offset.width_offset.get() - left_offset;
-    let bottom_offset = border_offset.height_offset.get() - top_offset;
+    let (left_offset, top_offset, right_offset, bottom_offset) = border_offset.sides();
     rect.left -= left_offset;
     rect.top -= top_offset;
     rect.right += right_offset;
@@ -1669,10 +1804,7 @@ fn calculate_client_rect(
     border_offset: &WindowBorderOffset,
     scale_factor: f32,
 ) -> Bounds<Pixels> {
-    let left_offset = border_offset.width_offset.get() / 2;
-    let top_offset = border_offset.height_offset.get() / 2;
-    let right_offset = border_offset.width_offset.get() - left_offset;
-    let bottom_offset = border_offset.height_offset.get() - top_offset;
+    let (left_offset, top_offset, right_offset, bottom_offset) = border_offset.sides();
     let left = rect.left + left_offset;
     let top = rect.top + top_offset;
     let right = rect.right - right_offset;
@@ -1855,9 +1987,79 @@ fn is_cloaked(hwnd: HWND) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::ClickState;
-    use gpui::{DevicePixels, MouseButton, point};
-    use std::time::Duration;
+    use super::{
+        ClickState, WindowBorderOffset, calculate_client_rect, calculate_window_rect,
+        drop_files_global,
+    };
+    use gpui::{Bounds, DevicePixels, FileDragPaths, MouseButton, point, px, size};
+    use std::{cell::Cell, path::PathBuf, time::Duration};
+    use windows::Win32::UI::Shell::HDROP;
+
+    fn border(width: i32, height: i32, left: i32, top: i32) -> WindowBorderOffset {
+        WindowBorderOffset {
+            width_offset: Cell::new(width),
+            height_offset: Cell::new(height),
+            left_offset: Cell::new(left),
+            top_offset: Cell::new(top),
+        }
+    }
+
+    fn requested() -> Bounds<DevicePixels> {
+        Bounds::new(
+            point(DevicePixels(200), DevicePixels(150)),
+            size(DevicePixels(360), DevicePixels(240)),
+        )
+    }
+
+    #[test]
+    fn test_frame_sides_follow_the_real_client_offset() {
+        // System title bar: the caption is all above the client area.
+        assert_eq!(border(16, 39, 8, 31).sides(), (8, 31, 8, 8));
+        // Frameless: the client top stays at the window top, the whole frame height is below.
+        assert_eq!(border(16, 8, 8, 0).sides(), (8, 0, 8, 8));
+        // Offsets outside the frame are clamped instead of producing negative sides.
+        assert_eq!(border(16, 8, 20, -3).sides(), (16, 0, 0, 8));
+    }
+
+    #[test]
+    fn test_window_rect_keeps_the_requested_client_origin() {
+        // (border, expected window rect as left, top, right, bottom)
+        for (border, expected) in [
+            (border(16, 39, 8, 31), (192, 119, 568, 398)),
+            (border(16, 8, 8, 0), (192, 150, 568, 398)),
+        ] {
+            let rect = calculate_window_rect(requested(), &border);
+            assert_eq!((rect.left, rect.top, rect.right, rect.bottom), expected);
+
+            let client = calculate_client_rect(rect, &border, 1.0);
+            assert_eq!(client.origin, point(px(200.), px(150.)));
+            assert_eq!(client.size, size(px(360.), px(240.)));
+        }
+    }
+
+    #[test]
+    fn test_drop_files_global_round_trips_paths() {
+        let paths = FileDragPaths::new([
+            (PathBuf::from(r"C:\Users\Public\Documents"), true),
+            (PathBuf::from(r"C:\Temp\naïve file.txt"), false),
+            (PathBuf::from("C:\\Temp\\bad\0name"), false),
+            (PathBuf::from(r"C:\Temp\after skipped.txt"), false),
+        ]);
+        let global = drop_files_global(&paths).unwrap();
+        let mut names = Vec::new();
+        crate::with_file_names(HDROP(global.0), |name| names.push(name));
+        assert_eq!(
+            names,
+            [
+                r"C:\Users\Public\Documents",
+                r"C:\Temp\naïve file.txt",
+                r"C:\Temp\after skipped.txt",
+            ]
+        );
+
+        let only_invalid = FileDragPaths::new([(PathBuf::from("C:\\bad\0name"), false)]);
+        assert!(drop_files_global(&only_invalid).is_err());
+    }
 
     #[test]
     fn test_double_click_interval() {

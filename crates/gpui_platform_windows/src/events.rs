@@ -30,9 +30,10 @@ pub(crate) const WM_GPUI_FORCE_UPDATE_WINDOW: u32 = WM_GPUI_DOCK_MENU_ACTION + 1
 pub(crate) const WM_GPUI_KEYBOARD_LAYOUT_CHANGED: u32 = WM_GPUI_FORCE_UPDATE_WINDOW + 1;
 pub(crate) const WM_GPUI_GPU_DEVICE_LOST: u32 = WM_GPUI_KEYBOARD_LAYOUT_CHANGED + 1;
 pub(crate) const WM_GPUI_PRESENTABILITY_CHANGED: u32 = WM_GPUI_GPU_DEVICE_LOST + 1;
+pub(crate) const WM_GPUI_START_EXTERNAL_DRAG: u32 = WM_GPUI_PRESENTABILITY_CHANGED + 1;
 /// Wakes the wgpu renderer's device recovery (`gpui_renderer_wgpu::pump_recovery`).
 #[cfg(feature = "wgpu")]
-pub(crate) const WM_GPUI_GPU_RECOVERY: u32 = WM_GPUI_PRESENTABILITY_CHANGED + 1;
+pub(crate) const WM_GPUI_GPU_RECOVERY: u32 = WM_GPUI_PRESENTABILITY_CHANGED + 2;
 
 const SIZE_MOVE_LOOP_TIMER_ID: usize = 1;
 
@@ -132,7 +133,7 @@ impl WindowsWindowInner {
             WM_CLOSE => self.handle_close_msg(),
             WM_DESTROY => self.handle_destroy_msg(),
             WM_MOUSEMOVE => self.handle_mouse_move_msg(handle, lparam, wparam),
-            WM_MOUSELEAVE | WM_NCMOUSELEAVE => self.handle_mouse_leave_msg(),
+            WM_MOUSELEAVE | WM_NCMOUSELEAVE => self.handle_mouse_leave_msg(handle),
             WM_NCMOUSEMOVE => self.handle_nc_mouse_move_msg(handle, lparam),
             // Treat double click as a second single click, since we track the double clicks ourselves.
             // If you don't interact with any elements, this will fall through to the windows default
@@ -181,9 +182,9 @@ impl WindowsWindowInner {
             DM_POINTERHITTEST => self.handle_dm_pointer_hit_test(wparam),
             WM_GETOBJECT => self.handle_wm_getobject(wparam, lparam),
             WM_GPUI_PRESENTABILITY_CHANGED => self.handle_presentability_changed(wparam),
-            WM_GPUI_CURSOR_STYLE_CHANGED | WM_GPUI_FORCE_UPDATE_WINDOW => {
-                self.handle_gpui_events(handle, msg, wparam, lparam)
-            }
+            WM_GPUI_CURSOR_STYLE_CHANGED
+            | WM_GPUI_FORCE_UPDATE_WINDOW
+            | WM_GPUI_START_EXTERNAL_DRAG => self.handle_gpui_events(handle, msg, wparam, lparam),
             #[cfg(all(feature = "d3d11", not(feature = "wgpu")))]
             WM_GPUI_GPU_DEVICE_LOST => self.handle_gpui_events(handle, msg, wparam, lparam),
             _ => None,
@@ -524,7 +525,16 @@ impl WindowsWindowInner {
         if handled { Some(0) } else { Some(1) }
     }
 
-    fn handle_mouse_leave_msg(&self) -> Option<isize> {
+    fn handle_mouse_leave_msg(&self, handle: HWND) -> Option<isize> {
+        self.state.mouse_tracking.set(false);
+        // WM_MOUSELEAVE is sent when the mouse moves between the client and non-client area.
+        // GPUI handles input in both, so it shouldn't count as leaving the window.
+        let mut cursor = POINT::default();
+        if unsafe { GetCursorPos(&mut cursor) }.is_ok()
+            && unsafe { WindowFromPoint(cursor) } == handle
+        {
+            return Some(0);
+        }
         self.state.hovered.set(false);
         // The next window's `WM_SETCURSOR` picks its own cursor, so we just clear
         // the flag for tight `is_cursor_visible()` semantics.
@@ -536,14 +546,13 @@ impl WindowsWindowInner {
                 .hovered_status_change
                 .set(Some(callback));
         }
-        // BUBBLE: clear the hovered view even when Windows sends no final mouse move.
-        if let Some(mut input) = self.state.callbacks.input.take() {
-            input(PlatformInput::MouseExited(MouseExitEvent {
+        if let Some(mut func) = self.state.callbacks.input.take() {
+            func(PlatformInput::MouseExited(MouseExitEvent {
                 position: self.state.mouse_position.get(),
                 pressed_button: None,
                 modifiers: current_modifiers(),
             }));
-            self.state.callbacks.input.set(Some(input));
+            self.state.callbacks.input.set(Some(func));
         }
 
         Some(0)
@@ -988,6 +997,18 @@ impl WindowsWindowInner {
     }
 
     fn handle_wm_getobject(&self, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
+        // When the window draws its own titlebar, Windows still keeps
+        // `WS_SYSMENU` / `WS_MINIMIZEBOX` / `WS_MAXIMIZEBOX` so Snap Layouts,
+        // the system menu, and window animations keep working, and collapses
+        // the non-client top inset via `WM_NCCALCSIZE`. Returning `0` (or
+        // falling through to `DefWindowProcW`) for `OBJID_TITLEBAR` makes UIA
+        // instantiate the default non-client TitleBar proxy with offscreen
+        // Minimize/Maximize/Close buttons alongside the app's own caption
+        // buttons. Return `E_NOINTERFACE` so UIA omits the hidden native
+        // titlebar while leaving client-area AccessKit nodes untouched.
+        if let Some(result) = hidden_titlebar_getobject_result(self.hide_title_bar, lparam) {
+            return Some(result);
+        }
         let result = {
             let mut a11y = self.state.a11y.borrow_mut();
             let a11y = a11y.as_mut()?;
@@ -1470,7 +1491,7 @@ impl WindowsWindowInner {
     }
 
     fn handle_gpui_events(
-        &self,
+        self: &Rc<Self>,
         handle: HWND,
         message: u32,
         wparam: WPARAM,
@@ -1484,8 +1505,35 @@ impl WindowsWindowInner {
             WM_GPUI_FORCE_UPDATE_WINDOW => self.draw_window(handle, true),
             #[cfg(all(feature = "d3d11", not(feature = "wgpu")))]
             WM_GPUI_GPU_DEVICE_LOST => self.handle_device_lost(lparam),
+            WM_GPUI_START_EXTERNAL_DRAG => self.handle_start_external_drag(handle),
             _ => unreachable!(),
         }
+    }
+
+    fn handle_start_external_drag(self: &Rc<Self>, handle: HWND) -> Option<isize> {
+        let global = self.state.pending_external_drag.take()?;
+        start_file_drag(handle, global).log_err();
+        // GPUI handed its drag to the platform when it accepted this drag, and only `Ended`
+        // gives it back. When this message is handled in a nested message loop while the
+        // input callback is running, deliver `Ended` once that update completes instead.
+        let ended = PlatformInput::FileDrop(FileDropEvent::Ended);
+        if let Some(mut func) = self.state.callbacks.input.take() {
+            func(ended);
+            self.state.callbacks.input.set(Some(func));
+        } else {
+            let this = self.clone();
+            self.executor
+                .spawn(async move {
+                    if let Some(mut func) = this.state.callbacks.input.take() {
+                        func(ended);
+                        this.state.callbacks.input.set(Some(func));
+                    } else {
+                        log::error!("dropped FileDropEvent::Ended: input callback is in use");
+                    }
+                })
+                .detach();
+        }
+        Some(0)
     }
 
     #[cfg(all(feature = "d3d11", not(feature = "wgpu")))]
@@ -1615,8 +1663,7 @@ impl WindowsWindowInner {
     }
 
     fn start_tracking_mouse(&self, handle: HWND, flags: TRACKMOUSEEVENT_FLAGS) {
-        if !self.state.hovered.get() {
-            self.state.hovered.set(true);
+        if !self.state.mouse_tracking.replace(true) {
             unsafe {
                 TrackMouseEvent(&mut TRACKMOUSEEVENT {
                     cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
@@ -1626,6 +1673,8 @@ impl WindowsWindowInner {
                 })
                 .log_err()
             };
+        }
+        if !self.state.hovered.replace(true) {
             if let Some(mut callback) = self.state.callbacks.hovered_status_change.take() {
                 callback(true);
                 self.state
@@ -1982,6 +2031,14 @@ fn get_frame_thicknessy(dpi: u32) -> i32 {
     resize_frame_thickness + padding_thickness
 }
 
+fn hidden_titlebar_getobject_result(hide_title_bar: bool, lparam: LPARAM) -> Option<isize> {
+    if hide_title_bar && (lparam.0 as i32) == OBJID_TITLEBAR.0 {
+        Some(E_NOINTERFACE.0 as isize)
+    } else {
+        None
+    }
+}
+
 fn notify_frame_changed(handle: HWND) {
     unsafe {
         SetWindowPos(
@@ -2002,5 +2059,40 @@ fn notify_frame_changed(handle: HWND) {
                 | SWP_NOZORDER,
         )
         .log_err();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::hidden_titlebar_getobject_result;
+    use windows::Win32::{
+        Foundation::{E_NOINTERFACE, LPARAM},
+        UI::WindowsAndMessaging::{OBJID_CLIENT, OBJID_TITLEBAR},
+    };
+
+    #[test]
+    fn test_hidden_titlebar_suppresses_native_titlebar_getobject() {
+        let sign_extended = LPARAM(OBJID_TITLEBAR.0 as isize);
+        assert_eq!(
+            hidden_titlebar_getobject_result(true, sign_extended),
+            Some(E_NOINTERFACE.0 as isize)
+        );
+        assert!(hidden_titlebar_getobject_result(true, sign_extended).unwrap() < 0);
+
+        // Some callers zero-extend the 32-bit object ID into LPARAM on 64-bit Windows.
+        let zero_extended = LPARAM(OBJID_TITLEBAR.0 as u32 as isize);
+        assert_eq!(
+            hidden_titlebar_getobject_result(true, zero_extended),
+            Some(E_NOINTERFACE.0 as isize)
+        );
+
+        // Native titlebar windows keep the system TitleBar UIA proxy.
+        assert_eq!(hidden_titlebar_getobject_result(false, sign_extended), None);
+
+        // Client-area AccessKit queries pass through untouched.
+        let client_objid = LPARAM(OBJID_CLIENT.0 as isize);
+        let uia_root_objid = LPARAM(-25);
+        assert_eq!(hidden_titlebar_getobject_result(true, client_objid), None);
+        assert_eq!(hidden_titlebar_getobject_result(true, uia_root_objid), None);
     }
 }

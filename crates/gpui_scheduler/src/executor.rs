@@ -1,6 +1,8 @@
 #[cfg(all(target_family = "wasm", not(target_feature = "atomics")))]
 use crate::SpawnTime;
-use crate::{Instant, MaybeSend, Priority, RunnableMeta, Scheduler, SessionId, Timer};
+use crate::{
+    DedicatedOptions, Instant, MaybeSend, Priority, RunnableMeta, Scheduler, SessionId, Timer,
+};
 use async_task::Runnable;
 use std::{
     any::Any,
@@ -191,10 +193,12 @@ impl LocalExecutor {
         Fut: Future + 'static,
         Fut::Output: Send + Sync + 'static,
     {
-        self.scheduler
-            .clone()
-            .spawn_dedicated(box_dedicated(f))
-            .downcast::<Fut::Output>()
+        self.dedicated().spawn(f)
+    }
+
+    /// Returns a builder for dedicated work, which can name the thread it runs on.
+    pub fn dedicated(&self) -> DedicatedBuilder {
+        DedicatedBuilder::new(self.scheduler.clone())
     }
 
     fn schedule(&self) -> impl Fn(Runnable<RunnableMeta>) + Send + Sync + 'static {
@@ -230,6 +234,47 @@ impl SendLocalExecutor {
             .spawn(move |_| future, move |runnable| dispatch(runnable));
         runnable.schedule();
         Task(TaskState::Spawned(task))
+    }
+}
+
+/// Configures dedicated work before spawning it, like [`std::thread::Builder`].
+///
+/// Returned by [`LocalExecutor::dedicated`] and [`BackgroundExecutor::dedicated`].
+/// [`spawn`](Self::spawn) behaves like `spawn_dedicated` on those executors.
+#[must_use = "dedicated work only starts when `spawn` is called"]
+pub struct DedicatedBuilder {
+    scheduler: Arc<dyn Scheduler>,
+    options: DedicatedOptions,
+}
+
+impl DedicatedBuilder {
+    fn new(scheduler: Arc<dyn Scheduler>) -> Self {
+        Self {
+            scheduler,
+            options: DedicatedOptions::default(),
+        }
+    }
+
+    /// Names the thread the work runs on, as shown in debuggers, profilers and
+    /// crash reports. Schedulers that don't create a thread, such as
+    /// `TestScheduler`, ignore the name.
+    pub fn name(mut self, name: impl Into<String>) -> Self {
+        self.options.name = Some(name.into());
+        self
+    }
+
+    /// Spawns `f` on a fresh session pinned to its own [`LocalExecutor`]. See
+    /// [`BackgroundExecutor::spawn_dedicated`].
+    #[track_caller]
+    pub fn spawn<F, Fut>(self, f: F) -> Task<Fut::Output>
+    where
+        F: FnOnce(LocalExecutor) -> Fut + Send + 'static,
+        Fut: Future + 'static,
+        Fut::Output: Send + Sync + 'static,
+    {
+        self.scheduler
+            .spawn_dedicated_with(self.options, box_dedicated(f))
+            .downcast::<Fut::Output>()
     }
 }
 
@@ -413,10 +458,12 @@ impl BackgroundExecutor {
         Fut: Future + 'static,
         Fut::Output: Send + Sync + 'static,
     {
-        self.scheduler
-            .clone()
-            .spawn_dedicated(box_dedicated(f))
-            .downcast::<Fut::Output>()
+        self.dedicated().spawn(f)
+    }
+
+    /// Returns a builder for dedicated work, which can name the thread it runs on.
+    pub fn dedicated(&self) -> DedicatedBuilder {
+        DedicatedBuilder::new(self.scheduler.clone())
     }
 
     fn schedule_with_priority(
