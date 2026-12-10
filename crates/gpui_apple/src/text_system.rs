@@ -184,15 +184,20 @@ impl PlatformTextSystem for AppleTextSystem {
     }
 
     /// BUBBLE: octets d'une police ajoutée par `add_fonts` (celles du jeu), sans copie : le jeu
-    /// rend lui-même ses textes à contour et à ombre. font-kit ne lit pas le fichier d'une police
-    /// du système, et une collection (`ttcf`) ne dit pas laquelle de ses faces est la bonne :
-    /// `None`, GPUI peint alors ces glyphes.
+    /// rend lui-même ses textes à contour et à ombre. La police chargée ne les garde pas (ses
+    /// réglages la recréent depuis Core Text) : ils viennent de la source en mémoire, par le nom
+    /// PostScript. Une police du système n'y est pas : `None`, GPUI peint alors ses glyphes.
     fn font_data(&self, font_id: FontId) -> Option<FontData> {
-        let bytes = self.0.read().fonts.get(font_id.0)?.copy_font_data()?;
-        if bytes.starts_with(b"ttcf") {
-            return None;
+        let state = self.0.read();
+        // Une chaîne par appel : le jeu demande chaque police une fois par scène, hors des frames.
+        let name = state.fonts.get(font_id.0)?.postscript_name()?;
+        match state.memory_source.select_by_postscript_name(&name).ok()? {
+            Handle::Memory { bytes, font_index } => Some(FontData {
+                bytes,
+                index: font_index,
+            }),
+            _ => None,
         }
-        Some(FontData { bytes, index: 0 })
     }
 
     fn typographic_bounds(&self, font_id: FontId, glyph_id: GlyphId) -> Result<Bounds<f32>> {
