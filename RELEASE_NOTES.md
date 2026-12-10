@@ -53,6 +53,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Fixed
 
+- gpui_platform_windows: Omit the hidden native `TitleBar` from the Windows UI Automation tree when a window draws its own titlebar (`appears_transparent: true` or `titlebar: None`), so offscreen native Minimize/Maximize/Close buttons no longer duplicate custom caption buttons. ([#322](https://github.com/zed-industries/gpui/pull/322))
 - gpui: `gpui::block_on` no longer deadlocks when called re-entrantly, by updating `pollster` to 1.0. ([#336](https://github.com/zed-industries/gpui/pull/336))
 - gpui_platform_linux: Wayland layer-shell windows keep explicitly requested dimensions and use compositor suggestions only for dimensions requested as zero.
 - gpui: `#[gpui::bench]`, `bench_group!`, and `bench_main!` reach Criterion through gpui, so a benchmark crate no longer needs its own `criterion` dependency to use them. ([#286](https://github.com/zed-industries/gpui/pull/286))
