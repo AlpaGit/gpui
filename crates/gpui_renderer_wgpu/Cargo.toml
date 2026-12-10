@@ -17,9 +17,11 @@ doctest = false
 
 [features]
 default = []
-bench-support = ["gpui/bench-support", "dep:image"]
+bench-support = ["gpui/bench-support"]
+# BUBBLE: contrôle des tuiles depuis les bancs sur le vrai backend.
+atlas-inspection = ["gpui/atlas-inspection"]
 font-kit = ["dep:font-kit"]
-test-support = ["gpui/test-support", "dep:image"]
+test-support = ["gpui/test-support"]
 
 [dependencies]
 gpui.workspace = true
@@ -28,7 +30,9 @@ bytemuck.workspace = true
 cosmic-text = "0.19.0"
 etagere.workspace = true
 itertools.workspace = true
-image = { workspace = true, optional = true }
+# BUBBLE: plus optionnel : la capture des fenêtres (`WgpuRenderer::render_to_image`) sert au jeu
+# hors des tests. GPUI en dépend déjà sur toutes les cibles, rien de plus n'est compilé.
+image.workspace = true
 log.workspace = true
 parking_lot.workspace = true
 profiling.workspace = true
@@ -47,20 +51,36 @@ font-kit = { workspace = true, optional = true }
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
 wgpu = { workspace = true, features = ["std", "metal", "gles", "vulkan", "wgsl", "webgpu"] }
 
-[target.'cfg(not(any(target_os = "linux", target_os = "freebsd")))'.dependencies]
+# BUBBLE: Direct3D 12, puis Vulkan (cartes NVIDIA et AMD anciennes que Direct3D 12 n'expose
+# pas), puis GLES via ANGLE sur D3D11 (`windows_angle` dans la configuration Cargo), avant
+# le rendu logiciel WARP (`WgpuContext::native_passes`). Vulkan et ANGLE ne
+# se chargent qu'à leur passe : les couches d'overlay tierces de Vulkan plantaient au chargement,
+# elles ne voient donc plus un poste dont Direct3D 12 marche (renderdoc reste, wgpu-core le force
+# en natif).
+[target.'cfg(target_os = "windows")'.dependencies]
+wgpu = { workspace = true, features = ["std", "dx12", "vulkan", "gles", "wgsl"] }
+# BUBBLE: `ID3D12Device5::RemoveDevice` pour la sonde de perte du device (`device_removal.rs`),
+# sur le device Direct3D 12 de wgpu-hal. Même crate et même version que wgpu-hal : rien de plus
+# n'est compilé.
+# + DXGI : les cartes de la sélection Direct3D 12 lues sans device (`dx12_selection.rs`).
+windows = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Direct3D12", "Win32_Graphics_DirectComposition", "Win32_Graphics_Dxgi"] }
+
+[target.'cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "windows")))'.dependencies]
 wgpu = { workspace = true, default-features = true }
 
 [target.'cfg(target_family = "wasm")'.dependencies]
 js-sys.workspace = true
 web-sys = { workspace = true, features = ["HtmlCanvasElement"] }
-wgpu = { workspace = true, features = ["webgl"] }
+# BUBBLE: `fragile-send-sync-non-atomic-wasm` : types `Send` et `Sync` dans le WASM mono-fil, comme
+# les travaux de fond (`MaybeSend`). Seulement ici : le bureau ne compile pas une seconde pile wgpu.
+wgpu = { workspace = true, features = ["webgl", "fragile-send-sync-non-atomic-wasm"] }
 
 [dev-dependencies]
 criterion.workspace = true
 gpui = { workspace = true, features = ["bench-support"] }
 image.workspace = true
-# Validate shaders with the same Naga version that wgpu uses at runtime.
-naga = { version = "31.0.1", features = ["wgsl-in"] }
+# BUBBLE: naga pris dans `[workspace.dependencies]` (même révision que wgpu).
+naga = { workspace = true, features = ["wgsl-in"] }
 
 [[bench]]
 name = "layout_line"

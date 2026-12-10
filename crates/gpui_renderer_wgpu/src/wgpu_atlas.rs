@@ -64,8 +64,10 @@ struct PendingUpload {
 }
 
 struct WgpuAtlasTextures {
-    device: Arc<wgpu::Device>,
-    queue: Arc<wgpu::Queue>,
+    /// BUBBLE: `None` between a lost device and its recovery: the atlas lets go of the lost
+    /// device without waiting for the next one (under Direct3D 12, the driver only creates a
+    /// new device once the old one is released).
+    gpu: Option<AtlasGpu>,
     max_texture_size: u32,
     color_texture_format: wgpu::TextureFormat,
     storage: WgpuAtlasStorage,
@@ -75,6 +77,19 @@ struct WgpuAtlasTextures {
     dropped_texture_count: u64,
     #[cfg(not(target_family = "wasm"))]
     reclaim_poll: Arc<Mutex<ReclaimPollState>>,
+}
+
+/// The context's device and queue, shared with the renderer.
+struct AtlasGpu {
+    device: Arc<wgpu::Device>,
+    queue: Arc<wgpu::Queue>,
+}
+
+impl AtlasGpu {
+    #[cfg(not(target_family = "wasm"))]
+    fn handles(&self) -> (Arc<wgpu::Device>, Arc<wgpu::Queue>) {
+        (Arc::clone(&self.device), Arc::clone(&self.queue))
+    }
 }
 
 pub struct WgpuTextureInfo {
@@ -91,8 +106,7 @@ impl WgpuAtlas {
     ) -> Self {
         let max_texture_size = device.limits().max_texture_dimension_2d;
         let state = AtlasState::new(WgpuAtlasTextures {
-            device,
-            queue,
+            gpu: Some(AtlasGpu { device, queue }),
             max_texture_size,
             color_texture_format,
             storage: WgpuAtlasStorage::default(),
@@ -130,11 +144,12 @@ impl WgpuAtlas {
     pub fn schedule_reclaim_poll(&self) {
         let (device, queue, reclaim_poll) = {
             let lock = self.state.lock();
-            (
-                Arc::clone(&lock.backend.device),
-                Arc::clone(&lock.backend.queue),
-                Arc::clone(&lock.backend.reclaim_poll),
-            )
+            // BUBBLE: no device to poll between a lost device and the next one.
+            let Some(gpu) = &lock.backend.gpu else {
+                return;
+            };
+            let (device, queue) = gpu.handles();
+            (device, queue, Arc::clone(&lock.backend.reclaim_poll))
         };
         Self::schedule_reclaim_poll_with(device, queue, reclaim_poll);
     }
@@ -256,9 +271,32 @@ impl WgpuAtlas {
     /// The atlas will lazily recreate textures as needed on subsequent frames.
     pub fn handle_device_lost(&self, context: &WgpuContext) {
         self.state.lock().clear(|textures| {
-            textures.device = context.device.clone();
-            textures.queue = context.queue.clone();
+            textures.gpu = Some(AtlasGpu {
+                device: Arc::clone(&context.device),
+                queue: Arc::clone(&context.queue),
+            });
             textures.color_texture_format = context.color_texture_format();
+            // BUBBLE: the next device can be another adapter's.
+            textures.max_texture_size = context.device.limits().max_texture_dimension_2d;
+            textures.storage = WgpuAtlasStorage::default();
+            textures.pending_uploads.clear();
+            textures.dropped_textures = false;
+            #[cfg(not(target_family = "wasm"))]
+            {
+                textures.reclaim_poll.lock().stopped = true;
+                textures.reclaim_poll = Arc::new(Mutex::new(ReclaimPollState::default()));
+            }
+        });
+    }
+}
+
+impl WgpuAtlas {
+    /// BUBBLE: the device is lost: textures, tiles and device are let go at once, before the
+    /// next device is created (`handle_device_lost`). Until then, `get_or_insert_with` hands
+    /// out an empty tile.
+    pub fn release_device(&self) {
+        self.state.lock().clear(|textures| {
+            textures.gpu = None;
             textures.storage = WgpuAtlasStorage::default();
             textures.pending_uploads.clear();
             textures.dropped_textures = false;
@@ -277,7 +315,23 @@ impl PlatformAtlas for WgpuAtlas {
         key: AtlasKey,
         build: &mut dyn FnMut() -> Result<Option<(Size<DevicePixels>, Cow<'a, [u8]>)>>,
     ) -> Result<Option<AtlasTile>> {
-        self.state.lock().get_or_insert_with(key, build)
+        let mut state = self.state.lock();
+        // BUBBLE: between a lost device and the next one, an empty tile. The caller makes a
+        // zero-sized sprite of it; nothing is rasterized or kept under the key (the real tile is
+        // made at the first draw on the next device), nothing is logged. Not `None`:
+        // `paint_glyph` and GPUI's images expect a tile.
+        if state.backend.gpu.is_none() {
+            return Ok(Some(AtlasTile {
+                texture_id: AtlasTextureId {
+                    index: 0,
+                    kind: key.texture_kind(),
+                },
+                tile_id: TileId(0),
+                padding: 0,
+                bounds: Bounds::default(),
+            }));
+        }
+        state.get_or_insert_with(key, build)
     }
 
     fn remove(&self, key: &AtlasKey) {
@@ -286,13 +340,10 @@ impl PlatformAtlas for WgpuAtlas {
             let mut lock = self.state.lock();
             let dropped_before = lock.backend.dropped_texture_count;
             lock.remove(key);
-            (lock.backend.dropped_texture_count != dropped_before).then(|| {
-                (
-                    Arc::clone(&lock.backend.device),
-                    Arc::clone(&lock.backend.queue),
-                    Arc::clone(&lock.backend.reclaim_poll),
-                )
-            })
+            (lock.backend.dropped_texture_count != dropped_before)
+                .then(|| lock.backend.gpu.as_ref().map(AtlasGpu::handles))
+                .flatten()
+                .map(|(device, queue)| (device, queue, Arc::clone(&lock.backend.reclaim_poll)))
         };
         #[cfg(target_family = "wasm")]
         self.state.lock().remove(key);
@@ -312,13 +363,10 @@ impl PlatformAtlas for WgpuAtlas {
             let mut lock = self.state.lock();
             let dropped_before = lock.backend.dropped_texture_count;
             lock.remove_where(predicate);
-            (lock.backend.dropped_texture_count != dropped_before).then(|| {
-                (
-                    Arc::clone(&lock.backend.device),
-                    Arc::clone(&lock.backend.queue),
-                    Arc::clone(&lock.backend.reclaim_poll),
-                )
-            })
+            (lock.backend.dropped_texture_count != dropped_before)
+                .then(|| lock.backend.gpu.as_ref().map(AtlasGpu::handles))
+                .flatten()
+                .map(|(device, queue)| (device, queue, Arc::clone(&lock.backend.reclaim_poll)))
         };
         #[cfg(target_family = "wasm")]
         self.state.lock().remove_where(predicate);
@@ -339,6 +387,12 @@ impl PlatformAtlas for WgpuAtlas {
     fn take_glyphs_invalidated(&self) -> bool {
         self.glyphs_invalidated.take()
     }
+
+    // BUBBLE: application benches compare a tile's presence before and after its release.
+    #[cfg(any(feature = "bench-support", feature = "atlas-inspection"))]
+    fn contains(&self, key: &AtlasKey) -> bool {
+        self.state.lock().contains(key)
+    }
 }
 
 impl AtlasBackend for WgpuAtlasTextures {
@@ -349,6 +403,12 @@ impl AtlasBackend for WgpuAtlasTextures {
         size: Size<DevicePixels>,
         bytes: &[u8],
     ) -> Result<AtlasTile> {
+        // BUBBLE: between a lost device and its recovery, nothing to allocate; the tile is made
+        // again at the first draw after the recovery.
+        anyhow::ensure!(
+            self.gpu.is_some(),
+            "GPU lost, tile made again after the recovery"
+        );
         let tile = self
             .allocate(size, kind, is_image)
             .context("failed to allocate")?;
@@ -448,7 +508,9 @@ impl WgpuAtlasTextures {
             .saturating_mul(size.height.0 as usize)
             .saturating_mul(bytes_per_pixel);
 
-        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+        // INVARIANT: textures are only pushed by `insert`, which checks the GPU.
+        let gpu = self.gpu.as_ref().expect("GPU checked by insert");
+        let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("atlas"),
             size: wgpu::Extent3d {
                 width: size.width.0 as u32,
@@ -522,13 +584,17 @@ impl WgpuAtlasTextures {
     }
 
     fn flush_uploads(&mut self) {
+        // BUBBLE: without a device, `release_device` already emptied the pending uploads.
+        let Some(gpu) = &self.gpu else {
+            return;
+        };
         for ((id, _), upload) in self.pending_uploads.drain() {
             let Some(texture) = self.storage.get(id) else {
                 continue;
             };
             let bytes_per_pixel = texture.bytes_per_pixel();
 
-            self.queue.write_texture(
+            gpu.queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
                     texture: &texture.texture,
                     mip_level: 0,
@@ -1088,6 +1154,48 @@ mod tests {
         atlas.clear();
         assert!(atlas.take_glyphs_invalidated());
         assert!(!atlas.take_glyphs_invalidated());
+        Ok(())
+    }
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod device_loss_tests {
+    use gpui::{ImageId, RenderImageParams, size};
+
+    use super::*;
+
+    /// BUBBLE: entre la perte du device et le suivant, l'atlas rend une tuile vide sans
+    /// rasteriser ni garder la clé ; sur le device suivant, la vraie tuile se fait.
+    #[test]
+    fn atlas_without_a_device_hands_out_empty_tiles() -> anyhow::Result<()> {
+        let (context, _) = WgpuContext::new_headless()?;
+        let atlas = WgpuAtlas::from_context(&context);
+        let key = AtlasKey::Image(RenderImageParams {
+            image_id: ImageId(1),
+            frame_index: 0,
+        });
+        let pixels = [0u8; 16];
+        let mut built = 0;
+        let mut build = || {
+            built += 1;
+            Ok(Some((
+                size(DevicePixels(2), DevicePixels(2)),
+                Cow::Borrowed(&pixels[..]),
+            )))
+        };
+
+        atlas.release_device();
+        let empty = atlas
+            .get_or_insert_with(key.clone(), &mut build)?
+            .ok_or_else(|| anyhow::anyhow!("no tile"))?;
+        assert_eq!(empty.bounds.size, Size::default());
+
+        atlas.handle_device_lost(&context);
+        let tile = atlas
+            .get_or_insert_with(key, &mut build)?
+            .ok_or_else(|| anyhow::anyhow!("no tile"))?;
+        assert_eq!(tile.bounds.size, size(DevicePixels(2), DevicePixels(2)));
+        assert_eq!(built, 1);
         Ok(())
     }
 }

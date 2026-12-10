@@ -4,7 +4,7 @@ use cosmic_text::{
     FontFeatures as CosmicFontFeatures, FontSystem, ShapeBuffer, ShapeLine, Stretch, Style, Weight,
 };
 use gpui::{
-    Bounds, DevicePixels, FallbackFontClass, Font, FontFallbacks, FontFeatures, FontId,
+    Bounds, DevicePixels, FallbackFontClass, Font, FontData, FontFallbacks, FontFeatures, FontId,
     FontMetrics, FontRun, GlyphId, IsZero as _, LineLayout, MissingGlyph, MissingGlyphSink, Pixels,
     PlatformTextSystem, RenderGlyphParams, SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ShapedGlyph,
     ShapedRun, SharedString, Size, TextRenderingMode, point, size,
@@ -129,7 +129,11 @@ impl CosmicTextSystem {
     }
 
     pub fn new(system_font_fallback: &str) -> Self {
-        let font_system = FontSystem::new();
+        // BUBBLE: faces du système gardées mappées dès le chargement (`share_system_faces`).
+        #[cfg_attr(not(target_os = "windows"), expect(unused_mut))]
+        let mut font_system = FontSystem::new();
+        #[cfg(target_os = "windows")]
+        share_system_faces(&mut font_system);
 
         Self(RwLock::new(CosmicTextSystemState {
             font_system,
@@ -279,7 +283,57 @@ impl PlatformTextSystem for CosmicTextSystem {
         _font_id: FontId,
         _font_size: Pixels,
     ) -> TextRenderingMode {
-        TextRenderingMode::Subpixel
+        // Grayscale glyph rasterization across platforms: only mode compatible
+        // macOS et de WebGL2, atlas quatre fois plus petit, plus proche des fenêtres du TS.
+        TextRenderingMode::Grayscale
+    }
+
+    // BUBBLE: octets de la police chargée et index de sa face (`gpui::TextSystem::font_data`),
+    // pour les textes que le jeu rend lui-même (contour, ombre, emoji COLR v1 de `bubble-ui`).
+    fn font_data(&self, font_id: FontId) -> Option<FontData> {
+        let state = self.0.read();
+        let font = Arc::clone(&state.loaded_fonts.get(font_id.0)?.font);
+        let index = state.font_system.db().face(font.id())?.index;
+        // Une poignée par appel : le jeu la garde par police.
+        Some(FontData {
+            bytes: Arc::new(LoadedFontBytes(font)),
+            index,
+        })
+    }
+}
+
+/// BUBBLE: octets d'une police chargée, gardés par la police elle-même (aucune copie).
+struct LoadedFontBytes(Arc<CosmicTextFont>);
+
+impl AsRef<[u8]> for LoadedFontBytes {
+    fn as_ref(&self) -> &[u8] {
+        self.0.data()
+    }
+}
+
+/// BUBBLE: cosmic-text classe toutes les faces de sa base pour chaque nouvel ensemble
+/// d'attributs (famille, graisse, style) et, pour chaque face d'une autre graisse, rouvre et
+/// mappe son fichier pour lire l'axe `wght` (`FontMatchKey::new`) : 4 à 10 ms par classement
+/// sur les 168 faces du poste de mesure, payés au premier usage de chaque graisse, souvent à
+/// l'ouverture d'une fenêtre. Mappées une fois au chargement (7 ms), un classement prend
+/// 0,03 à 0,4 ms. cosmic-text garde déjà ainsi chaque face qu'il utilise (`get_font`).
+/// Windows seulement, le seul système mesuré ; le web n'a pas de polices du système.
+#[cfg(target_os = "windows")]
+fn share_system_faces(font_system: &mut FontSystem) {
+    let db = font_system.db_mut();
+    // Les identifiants se relèvent avant le partage, qui réécrit la source de chaque face ;
+    // une fois au lancement, environ 170 entrées.
+    let ids: Vec<_> = db.faces().map(|face| face.id).collect();
+    for id in ids {
+        // SAFETY: le mappage montre les octets du fichier tant qu'il vit. Windows refuse de
+        // tronquer ou de supprimer un fichier mappé, donc la vue garde sa taille ; une écriture
+        // en place reste possible sur une police par utilisateur (`AppData`), sans droits
+        // d'administrateur, et changerait les octets lus. Le lecteur de polices vérifie ses
+        // bornes, et cosmic-text prend ce même risque pour chaque face qu'il utilise
+        // (`FontSystem::get_font`). Une face dont le fichier ne s'ouvre pas garde sa source.
+        unsafe {
+            db.make_shared_face_data(id);
+        }
     }
 }
 
@@ -521,9 +575,12 @@ impl CosmicTextSystemState {
         let font_ref = loaded_font.font.as_swash();
         let pixel_size = f32::from(params.font_size);
 
+        // BUBBLE: le décalage est une fraction de pixel de l'écran, et la taille ci-dessous est
+        // déjà en pixels de l'écran : le diviser par l'échelle donnait un pas de 0,11 à 0,13 px
+        // au lieu de 0,25 à l'échelle 2 (mesure du 08/11, DirectWrite donne bien 0,25).
         let subpixel_offset = Vector::new(
-            params.subpixel_variant.x as f32 / SUBPIXEL_VARIANTS_X as f32 / params.scale_factor,
-            params.subpixel_variant.y as f32 / SUBPIXEL_VARIANTS_Y as f32 / params.scale_factor,
+            params.subpixel_variant.x as f32 / SUBPIXEL_VARIANTS_X as f32,
+            params.subpixel_variant.y as f32 / SUBPIXEL_VARIANTS_Y as f32,
         );
 
         let mut scaler = self
