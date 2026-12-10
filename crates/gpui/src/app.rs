@@ -1783,6 +1783,17 @@ impl App {
         })
     }
 
+    /// Opens a window before returning, for tests that hold `&mut App` and need its handle at
+    /// once. Applications use [`Self::open_window`], which opens it on the next turn of the loop.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn open_test_window<V: 'static + Render>(
+        &mut self,
+        options: crate::WindowOptions,
+        build_root_view: impl FnOnce(&mut Window, &mut App) -> Entity<V>,
+    ) -> anyhow::Result<WindowHandle<V>> {
+        self.open_window_sync(options, build_root_view)
+    }
+
     pub(crate) fn open_window_sync<V: 'static + Render>(
         &mut self,
         options: crate::WindowOptions,
