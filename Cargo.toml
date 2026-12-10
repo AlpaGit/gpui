@@ -156,7 +156,10 @@ wasm-bindgen-futures = "0.4"
 wasm_thread = { version = "0.3.3", features = ["es_modules"] }
 web-sys = "0.3"
 web-time = "1.1.0"
-wgpu = { version = "31.0.1", default-features = false }
+# BUBBLE: AlpaGit/wgpu (wgpu 31): single-adapter DX12 `expose_adapter(luid)`, `Device::poll` reporting
+# `PollError::DeviceLost` on DX12 removal, DX12/Vulkan failure logging, WGL thread stack.
+wgpu = { git = "https://github.com/AlpaGit/wgpu.git", rev = "b46016ccedbcce49dbbf51850471427cf4769dff", default-features = false }
+naga = { git = "https://github.com/AlpaGit/wgpu.git", rev = "b46016ccedbcce49dbbf51850471427cf4769dff" }
 which = "8"
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_IO", "Win32_System_LibraryLoader", "Win32_System_Ole", "Win32_System_Threading", "Win32_System_Variant", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_Shell_PropertiesSystem", "Win32_UI_WindowsAndMessaging"] }
 windows-core = "0.62"
