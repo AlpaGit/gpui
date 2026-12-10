@@ -3,6 +3,10 @@
 
 pub use gpui::Platform;
 
+// BUBBLE: les deux procédures Win32 ne peuvent pas propager une panique jusqu'à l'exécutable.
+#[cfg(target_os = "windows")]
+pub use gpui_platform_windows::set_fatal_panic_handler;
+
 #[cfg(target_family = "wasm")]
 pub use gpui_platform_web::WebBackendPreference;
 

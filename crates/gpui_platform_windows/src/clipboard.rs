@@ -8,8 +8,8 @@ use windows::Win32::{
     System::{
         DataExchange::{
             CloseClipboard, CountClipboardFormats, EmptyClipboard, EnumClipboardFormats,
-            GetClipboardData, GetClipboardFormatNameW, OpenClipboard, RegisterClipboardFormatW,
-            SetClipboardData,
+            GetClipboardData, GetClipboardFormatNameW, IsClipboardFormatAvailable, OpenClipboard,
+            RegisterClipboardFormatW, SetClipboardData,
         },
         Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock},
         Ole::{CF_DIB, CF_HDROP, CF_UNICODETEXT},
@@ -101,6 +101,9 @@ pub(crate) fn read_from_clipboard() -> Option<ClipboardItem> {
     let mut format = 0;
     for _ in 0..count {
         format = unsafe { EnumClipboardFormats(format) };
+        if format == 0 {
+            break;
+        }
 
         if !have_text && format == CF_UNICODETEXT.0 as u32 {
             if let Some(entry) = read_string() {
@@ -118,6 +121,15 @@ pub(crate) fn read_from_clipboard() -> Option<ClipboardItem> {
                 have_files = true;
             }
         }
+    }
+
+    // BUBBLE: CountClipboardFormats/EnumClipboardFormats can omit CF_UNICODETEXT when Windows
+    // synthesizes it from CF_TEXT/CF_OEMTEXT placed by another application.
+    if !have_text
+        && unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT.0 as u32) }.is_ok()
+        && let Some(entry) = read_string()
+    {
+        entries.push(entry);
     }
 
     if entries.is_empty() {
@@ -345,14 +357,28 @@ fn gpui_to_image_format(value: ImageFormat) -> Option<image::ImageFormat> {
 struct ClipboardGuard;
 
 impl ClipboardGuard {
+    // BUBBLE: another Windows process (clipboard history, browser, Electron, another game window)
+    // can briefly lock the clipboard right after Ctrl+C; retry a few times before giving up.
+    const OPEN_ATTEMPTS: usize = 5;
+    const OPEN_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(2);
+
     fn open() -> Option<Self> {
-        match unsafe { OpenClipboard(None) } {
-            Ok(()) => Some(Self),
-            Err(e) => {
-                log::error!("Failed to open clipboard: {e}");
-                None
+        let mut last_error = None;
+        for attempt in 0..Self::OPEN_ATTEMPTS {
+            match unsafe { OpenClipboard(None) } {
+                Ok(()) => return Some(Self),
+                Err(e) => {
+                    last_error = Some(e);
+                    if attempt + 1 < Self::OPEN_ATTEMPTS {
+                        std::thread::sleep(Self::OPEN_RETRY_DELAY);
+                    }
+                }
             }
         }
+        if let Some(e) = last_error {
+            log::error!("Failed to open clipboard: {e}");
+        }
+        None
     }
 }
 
@@ -399,4 +425,19 @@ impl Drop for LockedGlobal {
 pub(crate) fn read_raw_clipboard_text() -> Option<String> {
     let _clip = ClipboardGuard::open()?;
     get_clipboard_string(CF_UNICODETEXT.0 as u32)
+}
+
+// BUBBLE: helper for testing synthesized CF_UNICODETEXT when an external Windows app writes only CF_TEXT.
+#[cfg(test)]
+pub(crate) fn write_ansi_text_for_test(text: &[u8]) {
+    use windows::Win32::System::Ole::CF_TEXT;
+
+    let Some(_clip) = ClipboardGuard::open() else {
+        panic!("Failed to open clipboard for ANSI test");
+    };
+    unsafe { EmptyClipboard().expect("EmptyClipboard") };
+    let mut nul_terminated = Vec::with_capacity(text.len() + 1);
+    nul_terminated.extend_from_slice(text);
+    nul_terminated.push(0);
+    set_clipboard_bytes(&nul_terminated, CF_TEXT.0 as u32).expect("SetClipboardData(CF_TEXT)");
 }
