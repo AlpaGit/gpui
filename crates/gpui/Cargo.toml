@@ -111,6 +111,7 @@ taffy = { workspace = true, features = [
     "flexbox",
     "grid",
     "block_layout",
+    "content_size",
 ] }
 thiserror.workspace = true
 unicode-segmentation.workspace = true

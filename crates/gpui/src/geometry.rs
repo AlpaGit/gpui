@@ -754,6 +754,23 @@ impl Bounds<Pixels> {
             })
     }
 
+    /// BUBBLE: bornes d'une fenêtre de banc ou de capture, à droite de tous les écrans, pour
+    /// qu'elle ne se voie pas sur le poste. Avec `WindowKind::PopUp` et `focus: false`, la
+    /// plateforme Windows la pose au bord droit réel de l'écran virtuel, en pixels physiques,
+    /// quelle que soit l'échelle de chaque écran (`gpui_windows`, `retrieve_window_placement`) :
+    /// l'appelant n'a aucun écran à mesurer.
+    pub fn off_screen(size: Size<Pixels>, cx: &App) -> Self {
+        let right = cx
+            .displays()
+            .iter()
+            .map(|display| display.bounds().right())
+            .fold(px(0.), |right, edge| right.max(edge));
+        Bounds {
+            origin: point(right + px(200.), px(0.)),
+            size,
+        }
+    }
+
     /// Generate maximized bounds for the given display or primary display if none is provided
     pub fn maximized(display_id: Option<DisplayId>, cx: &App) -> Self {
         let display = display_id
@@ -3719,13 +3736,17 @@ impl Default for DefiniteLength {
     }
 }
 
-/// A length that can be defined in pixels, rems, percent of parent, or auto.
+/// A length that can be defined in pixels, rems, percent of parent, auto or max-content.
 #[derive(Clone, Copy, PartialEq)]
 pub enum Length {
     /// A definite length specified either in pixels, rems, or as a fraction of the parent's size.
     Definite(DefiniteLength),
     /// An automatic length that is determined by the context in which it is used.
     Auto,
+    /// BUBBLE: la taille du contenu sans coupure (`max-content` de CSS), que taffy mesure pour
+    /// une taille (`Style::size`, `min_size`, `max_size`, `flex_basis`), même dans un bloc
+    /// contenant plus étroit ; un inset ou une marge n'a pas de mot-clé de taille (`taffy.rs`).
+    MaxContent,
 }
 
 impl Debug for Length {
@@ -3739,11 +3760,13 @@ impl Display for Length {
         match self {
             Length::Definite(definite_length) => write!(f, "{}", definite_length),
             Length::Auto => write!(f, "auto"),
+            Length::MaxContent => write!(f, "max-content"),
         }
     }
 }
 
-const EXPECTED_LENGTH: &str = "expected 'auto' or number with 'px', 'rem', or '%' suffix";
+const EXPECTED_LENGTH: &str =
+    "expected 'auto', 'max-content' or number with 'px', 'rem', or '%' suffix";
 
 impl TryFrom<&'_ str> for Length {
     type Error = anyhow::Error;
@@ -3751,6 +3774,8 @@ impl TryFrom<&'_ str> for Length {
     fn try_from(value: &'_ str) -> Result<Self, Self::Error> {
         if value == "auto" {
             Ok(Length::Auto)
+        } else if value == "max-content" {
+            Ok(Length::MaxContent)
         } else if let Ok(definite_length) = value.try_into() {
             Ok(Length::Definite(definite_length))
         } else {
@@ -3769,7 +3794,7 @@ impl JsonSchema for Length {
     fn json_schema(_generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
         json_schema!({
             "type": "string",
-            "pattern": r"^(auto|-?\d+(\.\d+)?(px|rem|%))$"
+            "pattern": r"^(auto|max-content|-?\d+(\.\d+)?(px|rem|%))$"
         })
     }
 }
@@ -4043,7 +4068,7 @@ impl IsZero for Length {
     fn is_zero(&self) -> bool {
         match self {
             Length::Definite(length) => length.is_zero(),
-            Length::Auto => false,
+            Length::Auto | Length::MaxContent => false,
         }
     }
 }

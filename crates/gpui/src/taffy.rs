@@ -1,15 +1,12 @@
 use crate::{
     AbsoluteLength, App, Bounds, DefiniteLength, Edges, GridTemplate, Length, PathHash, Pixels,
     Point, Size, Style, Window, size,
-    util::{
-        ceil_to_device_pixel, round_half_toward_zero, round_stroke_to_device_pixel,
-        round_to_device_pixel,
-    },
+    util::{ceil_to_device_pixel, round_stroke_to_device_pixel, round_to_device_pixel},
 };
 use gpui_util::collections::{FxHashMap, FxHashSet};
 use slotmap::{DefaultKey, KeyData, SecondaryMap};
 use smallvec::SmallVec;
-use std::{any::Any, fmt::Debug, ops::Range};
+use std::{any::Any, cell::Cell, fmt::Debug, ops::Range};
 use taffy::{
     TaffyTree, TraversePartialTree as _,
     geometry::{Point as TaffyPoint, Rect as TaffyRect, Size as TaffySize},
@@ -141,9 +138,16 @@ pub struct TaffyLayoutEngine {
     cache: LayoutCache,
     absolute_layout_bounds: FxHashMap<LayoutId, Bounds<Pixels>>,
     /// Unrounded absolute border-box top-left per-node coordinate in device pixels.
+    /// Unrounded absolute border-box top-left per-node coordinate in device pixels (BUBBLE:
+    /// whole at an isolated origin).
     absolute_outer_origins: FxHashMap<LayoutId, Point<f32>>,
+    // BUBBLE: composited layer roots explicitly marked during layout requests.
+    isolated_layout_origins: FxHashSet<LayoutId>,
     computed_layouts: FxHashSet<LayoutId>,
     layout_bounds_scratch_space: Vec<LayoutId>,
+    /// BUBBLE: device pixels per design pixel of the styles requested now
+    /// (`Window::with_layout_design_unit`); `None`: lengths at 1/64 of a device pixel.
+    design_unit: Option<f32>,
 }
 
 /// Layout nodes requested by elements under one element ID path, in request order.
@@ -161,6 +165,9 @@ struct LayoutScope {
 struct CachedNode {
     /// What the node's Taffy style was converted from, compared before converting again.
     style: LayoutStyle,
+    /// BUBBLE: whether the measured size is rounded up to the device pixel before layout
+    /// (upstream's choice), or kept fractional as in CSS (`request_keyed_measure_unsnapped`).
+    snap_measured: bool,
     /// The last frame the node was requested in.
     frame: u64,
     /// Whether `stretch_auto_size_to_fill` changed the Taffy style since it was converted.
@@ -196,9 +203,17 @@ impl TaffyLayoutEngine {
             cache: LayoutCache::default(),
             absolute_layout_bounds: FxHashMap::default(),
             absolute_outer_origins: FxHashMap::default(),
+            isolated_layout_origins: FxHashSet::default(),
             computed_layouts: FxHashSet::default(),
             layout_bounds_scratch_space: Vec::new(),
+            design_unit: None,
         }
+    }
+
+    /// BUBBLE: design unit of the styles requested until the next call, returning the previous
+    /// one (`Window::with_layout_design_unit`).
+    pub fn replace_design_unit(&mut self, unit: Option<f32>) -> Option<f32> {
+        std::mem::replace(&mut self.design_unit, unit)
     }
 
     /// Drops every layout node kept from earlier frames, so the next frame builds its
@@ -209,6 +224,8 @@ impl TaffyLayoutEngine {
         self.cache = LayoutCache::default();
         self.absolute_layout_bounds.clear();
         self.absolute_outer_origins.clear();
+        // BUBBLE: identifiers are reused next frame.
+        self.isolated_layout_origins.clear();
         self.computed_layouts.clear();
     }
 
@@ -237,6 +254,8 @@ impl TaffyLayoutEngine {
             .evict_unrequested(&mut self.taffy, &mut self.contexts);
         self.absolute_layout_bounds.clear();
         self.absolute_outer_origins.clear();
+        // BUBBLE: identifiers are reused next frame.
+        self.isolated_layout_origins.clear();
         self.computed_layouts.clear();
     }
 
@@ -278,8 +297,86 @@ impl TaffyLayoutEngine {
             ) -> Size<Pixels>
             + 'static,
     {
+        self.request_keyed_measure_with(
+            scope,
+            style,
+            rem_size,
+            scale_factor,
+            key,
+            reuse,
+            measure,
+            true,
+        )
+    }
+
+    /// BUBBLE: like `request_keyed_measure`, without rounding the measured size before layout:
+    /// the leaf's edges snap to pixels afterwards, as in CSS (a 22.4 px line keeps its 22.4 px,
+    /// `bubble-ui` scenes). The lengths written in the style are still rounded before layout,
+    /// as everywhere in GPUI.
+    pub(crate) fn request_keyed_measure_unsnapped<K, F>(
+        &mut self,
+        scope: PathHash,
+        style: &Style,
+        rem_size: Pixels,
+        scale_factor: f32,
+        key: K,
+        reuse: fn(&mut K, &mut K) -> bool,
+        measure: F,
+    ) -> LayoutId
+    where
+        K: 'static,
+        F: FnMut(
+                &K,
+                Size<Option<Pixels>>,
+                Size<AvailableSpace>,
+                bool,
+                &mut Window,
+                &mut App,
+            ) -> Size<Pixels>
+            + 'static,
+    {
+        self.request_keyed_measure_with(
+            scope,
+            style,
+            rem_size,
+            scale_factor,
+            key,
+            reuse,
+            measure,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn request_keyed_measure_with<K, F>(
+        &mut self,
+        scope: PathHash,
+        style: &Style,
+        rem_size: Pixels,
+        scale_factor: f32,
+        key: K,
+        reuse: fn(&mut K, &mut K) -> bool,
+        measure: F,
+        snap_measured: bool,
+    ) -> LayoutId
+    where
+        K: 'static,
+        F: FnMut(
+                &K,
+                Size<Option<Pixels>>,
+                Size<AvailableSpace>,
+                bool,
+                &mut Window,
+                &mut App,
+            ) -> Size<Pixels>
+            + 'static,
+    {
         let id = self.acquire_node(scope, style, rem_size, scale_factor, &[]);
         let key_id = node_key(id);
+        // BUBBLE: a node that changes rounding is measured again.
+        let node = &mut self.cache.nodes[key_id];
+        let rounding_changed = node.snap_measured != snap_measured;
+        node.snap_measured = snap_measured;
         // A measure that measures the same as the node's previous one keeps the sizes
         // Taffy cached from it; any other must invalidate them. Updating a same-type
         // context in place avoids allocating and freeing a Box on steady-state frames.
@@ -295,7 +392,7 @@ impl TaffyLayoutEngine {
             self.contexts.insert(key_id, box_measure(key, measure));
             false
         };
-        if !reused {
+        if !reused || rounding_changed {
             self.taffy.mark_dirty(id).expect(EXPECT_MESSAGE);
         }
         id.into()
@@ -311,6 +408,7 @@ impl TaffyLayoutEngine {
     ) -> NodeId {
         // This is safe because LayoutId is repr(transparent) to taffy::tree::NodeId.
         let children = LayoutId::to_taffy_slice(children);
+        let design_unit = self.design_unit;
         let taffy = &mut self.taffy;
         let cache = &mut self.cache;
 
@@ -324,8 +422,12 @@ impl TaffyLayoutEngine {
                 node.frame, frame,
                 "layout node requested twice in one frame"
             );
-            if node.stretched || !node.style.matches(style, rem_size, scale_factor) {
-                node.style = LayoutStyle::new(style, rem_size, scale_factor);
+            if node.stretched
+                || !node
+                    .style
+                    .matches(style, rem_size, scale_factor, design_unit)
+            {
+                node.style = LayoutStyle::new(style, rem_size, scale_factor, design_unit);
                 node.stretched = false;
                 let taffy_style = node.style.to_taffy();
                 if taffy.style(id).expect(EXPECT_MESSAGE) != &taffy_style {
@@ -337,7 +439,7 @@ impl TaffyLayoutEngine {
             }
             id
         } else {
-            let style = LayoutStyle::new(style, rem_size, scale_factor);
+            let style = LayoutStyle::new(style, rem_size, scale_factor, design_unit);
             let taffy_style = style.to_taffy();
             let id = if let Some(id) = cache.free_nodes.pop() {
                 taffy.set_style(id, taffy_style).expect(EXPECT_MESSAGE);
@@ -349,6 +451,7 @@ impl TaffyLayoutEngine {
                 let id = taffy.new_leaf(taffy_style).expect(EXPECT_MESSAGE);
                 let node = CachedNode {
                     style,
+                    snap_measured: true,
                     frame,
                     stretched: false,
                 };
@@ -512,12 +615,16 @@ impl TaffyLayoutEngine {
         );
 
         let contexts = &mut self.contexts;
+        let nodes = &self.cache.nodes;
         self.taffy
             .compute_layout_with_measure(
                 id.into(),
                 available_space.into(),
                 |input, id, _, style| {
                     let node_context = contexts.get_mut(node_key(id));
+                    let snap_measured = nodes
+                        .get(node_key(id))
+                        .is_none_or(|node| node.snap_measured);
                     taffy::compute_leaf_layout(
                         input,
                         style,
@@ -553,7 +660,13 @@ impl TaffyLayoutEngine {
                                 window,
                                 cx,
                             );
-                            snap_measured_size_to_device_pixels(measured_size, scale_factor).into()
+                            // BUBBLE: upstream's rounding, or the size kept fractional.
+                            if snap_measured {
+                                snap_measured_size_to_device_pixels(measured_size, scale_factor)
+                                    .into()
+                            } else {
+                                measured_size.map(|d| d.0.max(0.0) * scale_factor).into()
+                            }
                         },
                     )
                 },
@@ -578,6 +691,8 @@ impl TaffyLayoutEngine {
     // by `scale_factor`, so that snapping targets physical pixels. Bounds
     // are divided by `scale_factor` before being returned to GPUI.
     //
+    // BUBBLE: layout edges now snap like Blink, halves up (`snap_like_blink`); the rule toward
+    // zero below only applies to rounding lengths before layout.
     // Midpoints are rounded toward zero. This is a stylistic choice: a
     // 1-logical-pixel line at 150% scale should render as 1 dp rather than
     // 2 dp.
@@ -646,7 +761,7 @@ impl TaffyLayoutEngine {
         let layout_size = layout.size;
         let parent = self.taffy.parent(id.0);
 
-        let absolute_outer_origin = match parent {
+        let mut absolute_outer_origin = match parent {
             Some(parent_id) => {
                 let parent_id = LayoutId::from(parent_id);
                 self.layout_bounds(parent_id, scale_factor);
@@ -658,19 +773,136 @@ impl TaffyLayoutEngine {
             }
             None => Point::from(layout_location),
         };
+        // BUBBLE: a layer Blink composites snaps its origin, and its descendants start from that
+        // pixel before each of their edges snaps as usual.
+        if self.isolated_layout_origins.contains(&id) {
+            absolute_outer_origin = absolute_outer_origin.map(|axis| snap_like_blink(axis, 0.).0);
+        }
         self.absolute_outer_origins
             .insert(id, absolute_outer_origin);
 
-        let absolute_far = absolute_outer_origin + Point::from(Size::from(layout_size));
+        // BUBBLE: edges snap like Blink (`snap_like_blink`) instead of upstream's halves toward
+        // zero: `bubble-ui` scenes reproduce Chromium to the pixel.
+        let size = Size::from(layout_size);
+        let (left, right) = snap_like_blink(absolute_outer_origin.x, size.width);
+        let (top, bottom) = snap_like_blink(absolute_outer_origin.y, size.height);
         let snapped_bounds = Bounds::from_corners(
-            absolute_outer_origin.map(round_half_toward_zero),
-            absolute_far.map(round_half_toward_zero),
+            Point { x: left, y: top },
+            Point {
+                x: right,
+                y: bottom,
+            },
         );
 
         let bounds = (snapped_bounds / scale_factor).map(Pixels);
         self.absolute_layout_bounds.insert(id, bounds);
         bounds
     }
+
+    // BUBBLE: a composited root sets the pixel origin for its descendants.
+    pub(crate) fn isolate_layout_origin(&mut self, id: LayoutId) {
+        self.isolated_layout_origins.insert(id);
+    }
+
+    /// BUBBLE: largeur de la boîte de contenu calculée par taffy, avant le calage des bords
+    /// (`layout_bounds`), en pixels logiques.
+    pub fn content_width_unsnapped(&self, id: LayoutId, scale_factor: f32) -> Pixels {
+        // INVARIANT: `id` vient de `request_layout` de cette frame, comme pour `layout_bounds`.
+        let layout = self.taffy.layout(id.into()).expect(EXPECT_MESSAGE);
+        let inner =
+            layout.padding.left + layout.padding.right + layout.border.left + layout.border.right;
+        Pixels((layout.size.width - inner) / scale_factor)
+    }
+
+    /// BUBBLE: boîte de contenu fractionnaire, avec le décalage appliqué à la boîte peinte.
+    pub(crate) fn content_bounds_unsnapped(
+        &self,
+        id: LayoutId,
+        painted: Bounds<Pixels>,
+        scale: f32,
+    ) -> Option<Bounds<Pixels>> {
+        // Les deux caches sont remplis ensemble au prepaint et vidés si le layout est recalculé.
+        let origin = self
+            .absolute_outer_origins
+            .get(&id)?
+            .map(|value| Pixels(value / scale));
+        let offset = painted.origin - self.absolute_layout_bounds.get(&id)?.origin;
+        let layout = self.taffy.layout(id.into()).ok()?;
+        // Taffy a déjà arrondi les épaisseurs de bordure en pixels de l'appareil.
+        let left = layout.border.left + layout.padding.left;
+        let top = layout.border.top + layout.padding.top;
+        let right = layout.border.right + layout.padding.right;
+        let bottom = layout.border.bottom + layout.padding.bottom;
+        let inset = Point {
+            x: Pixels(left / scale),
+            y: Pixels(top / scale),
+        };
+        let size = Size {
+            width: Pixels((layout.size.width - left - right).max(0.) / scale),
+            height: Pixels((layout.size.height - top - bottom).max(0.) / scale),
+        };
+        Some(Bounds::new(origin + offset + inset, size))
+    }
+
+    /// BUBBLE: défilement vertical maximal du contenu, descendants débordants compris.
+    /// Le bas visible et celui du débordement se calent chacun sur les pixels de l'appareil.
+    pub fn vertical_scroll_max(&mut self, id: LayoutId, scale_factor: f32) -> Pixels {
+        self.layout_bounds(id, scale_factor);
+        let origin = self.absolute_outer_origins[&id];
+        // INVARIANT: `id` vient de `request_layout` de cette frame, comme pour `layout_bounds`.
+        let layout = self.taffy.layout(id.into()).expect(EXPECT_MESSAGE);
+        let top = origin.y + layout.border.top;
+        let height = layout.size.height
+            - layout.border.top
+            - layout.border.bottom
+            - layout.scrollbar_size.height.min(layout.size.height);
+        let (_, visible_end) = snap_like_blink(top, height);
+        let (_, content_end) = snap_like_blink(top, layout.scrollable_overflow_rect.bottom());
+        Pixels((content_end - visible_end).max(0.) / scale_factor)
+    }
+}
+
+/// BUBBLE: calage d'une boîte sur les pixels de l'appareil, règle de Blink
+/// (`third_party/blink/renderer/platform/geometry/layout_unit.h` de Chromium) :
+/// - une longueur devient un `LayoutUnit`, `FixedPoint<6, int32_t>` : multiple de 1/64 de
+///   pixel, tronqué vers zéro (`value_(ClampRawValue(value * kFixedPointDenominator))`) ;
+/// - `Round()` vaut `ToInt() + ((Fraction().RawValue() + 32) >> 6)` : `floor(v + 1/2)`, les
+///   demis vers le haut, y compris pour une position négative ;
+/// - la position se cale par `Round()`, la taille par `SnapSizeToPixel(size, location)` :
+///   `Round(fraction + size) - Round(fraction)`, soit le bord lointain calé lui aussi, et un
+///   pixel au moins si la taille dépasse 4/64 de pixel.
+///
+/// Renvoie les deux bords calés d'un axe, en pixels de l'appareil. Même règle que
+/// `ToPixelSnappedRect` de Blink, qui cale aussi le rectangle où se peint l'image d'un `img`
+/// (`ImagePainter::PaintIntoRect`).
+pub fn snap_like_blink(origin: f32, size: f32) -> (f32, f32) {
+    // Une valeur assez proche d'un multiple de 1/64 y est ramenée avant la troncature : le
+    // bruit du flottant (50,499996 pour 50,5) ne doit pas faire changer un demi-pixel de côté.
+    // Ce bruit vaut quelques ulps de la grandeur : la tolérance en est proportionnelle (huit
+    // fois `f32::EPSILON`, 0,12/64 de pixel à 1920 px), avec un plancher près de zéro.
+    let layout_unit = |value: f32| {
+        let raw = value * 64.;
+        let nearest = raw.round();
+        let tolerance = (raw.abs() * 8. * f32::EPSILON).max(1e-3);
+        if (raw - nearest).abs() <= tolerance {
+            nearest
+        } else {
+            raw.trunc()
+        }
+    };
+    let round = |raw: f32| ((raw + 32.) / 64.).floor();
+    let near = round(layout_unit(origin));
+    // Le bord lointain se tronque en absolu, comme l'origine du voisin qui le partage : deux
+    // troncatures séparées perdraient jusqu'à 1/64 de pixel et ouvriraient une fente d'un
+    // pixel entre boîtes voisines. Blink tronque chaque décalage au 1/64 avant de les
+    // additionner ; ici la somme flottante se tronque une fois : même résultat pour des
+    // décalages déjà multiples de 1/64, 1/64 de pixel d'écart au plus sinon.
+    let mut far = round(layout_unit(origin + size));
+    let size = layout_unit(size);
+    if far == near && size.abs() > 4. {
+        far = near + size.signum();
+    }
+    (near, far)
 }
 
 impl LayoutCache {
@@ -746,11 +978,16 @@ fn border_widths_to_taffy(
     rem_size: Pixels,
     scale_factor: f32,
 ) -> TaffyRect<taffy::style::LengthPercentage> {
+    // BUBBLE: in a design unit (`in_design_unit`), a stroke keeps its reduced width (1 design
+    // px, 0.99 device px), like a box reduced by a CSS `transform`.
+    let in_design = DESIGN_UNIT.with(Cell::get).is_some();
     let snap = |w: &AbsoluteLength| {
-        taffy::style::LengthPercentage::length(round_stroke_to_device_pixel(
-            w.to_pixels(rem_size).0,
-            scale_factor,
-        ))
+        let logical = w.to_pixels(rem_size).0;
+        taffy::style::LengthPercentage::length(if in_design {
+            layout_unit(logical * scale_factor)
+        } else {
+            round_stroke_to_device_pixel(logical, scale_factor)
+        })
     };
     TaffyRect {
         top: snap(&widths.top),
@@ -774,21 +1011,36 @@ macro_rules! layout_style {
         struct LayoutStyle {
             rem_size: Pixels,
             scale_factor: f32,
+            /// BUBBLE: the design unit the lengths are converted in (`in_design_unit`).
+            design_unit: Option<f32>,
             $($field: $field_type,)*
         }
 
         impl LayoutStyle {
-            fn new(style: &Style, rem_size: Pixels, scale_factor: f32) -> Self {
+            fn new(
+                style: &Style,
+                rem_size: Pixels,
+                scale_factor: f32,
+                design_unit: Option<f32>,
+            ) -> Self {
                 Self {
                     rem_size,
                     scale_factor,
+                    design_unit,
                     $($field: Clone::clone(&style.$field),)*
                 }
             }
 
-            fn matches(&self, style: &Style, rem_size: Pixels, scale_factor: f32) -> bool {
+            fn matches(
+                &self,
+                style: &Style,
+                rem_size: Pixels,
+                scale_factor: f32,
+                design_unit: Option<f32>,
+            ) -> bool {
                 self.rem_size == rem_size
                     && self.scale_factor == scale_factor
+                    && self.design_unit == design_unit
                     $(&& self.$field == style.$field)*
             }
         }
@@ -824,7 +1076,12 @@ layout_style! {
 }
 
 impl LayoutStyle {
+    /// BUBBLE: lengths converted in the style's design unit.
     fn to_taffy(&self) -> taffy::style::Style {
+        in_design_unit(self.design_unit, || self.to_taffy_in_unit())
+    }
+
+    fn to_taffy_in_unit(&self) -> taffy::style::Style {
         use taffy::style_helpers::{fr, length, minmax, repeat};
 
         let rem_size = self.rem_size;
@@ -912,7 +1169,46 @@ impl LayoutStyle {
 
 impl ToTaffy<f32> for AbsoluteLength {
     fn to_taffy(&self, rem_size: Pixels, scale_factor: f32) -> f32 {
-        round_to_device_pixel(self.to_pixels(rem_size).0, scale_factor)
+        // BUBBLE: a length kept at 1/64 of a device pixel, truncated like a Blink `LayoutUnit`,
+        // instead of upstream's whole pixel. At a fractional scene scale (the TS client's CSS
+        // `zoom`, 1280x720: 2/3), margins, gaps and sizes rounded one by one added up. Box edges
+        // still snap at paint time (`snap_like_blink`), strokes keep their rounding
+        // (`round_stroke_to_device_pixel`).
+        layout_unit(self.to_pixels(rem_size).0 * scale_factor)
+    }
+}
+
+thread_local! {
+    /// BUBBLE: unité de design de la conversion de style en cours (`in_design_unit`).
+    static DESIGN_UNIT: Cell<Option<f32>> = const { Cell::new(None) };
+}
+
+/// BUBBLE: `convert` avec l'unité de design `unit` (pixels de l'appareil par pixel de design).
+fn in_design_unit<R>(unit: Option<f32>, convert: impl FnOnce() -> R) -> R {
+    let previous = DESIGN_UNIT.with(|cell| cell.replace(unit));
+    let converted = convert();
+    DESIGN_UNIT.with(|cell| cell.set(previous));
+    converted
+}
+
+/// BUBBLE: pixels de l'appareil au 1/64, tronqués vers zéro (`LayoutUnit(float)` de Blink).
+/// Dans une unité de design, au 1/64 de pixel de design puis réduits, comme Blink met en page
+/// une boîte réduite par `transform` CSS avant de la réduire ; une valeur à quelques ulps d'un
+/// multiple de 1/64 y est ramenée (le produit 10 × 0,99 / 0,99 vaut 9,999999).
+fn layout_unit(device: f32) -> f32 {
+    match DESIGN_UNIT.with(Cell::get) {
+        None => (device * 64.0).trunc() / 64.0,
+        Some(unit) => {
+            let raw = device / unit * 64.0;
+            let nearest = raw.round();
+            let tolerance = (raw.abs() * 8. * f32::EPSILON).max(1e-3);
+            let units = if (raw - nearest).abs() <= tolerance {
+                nearest
+            } else {
+                raw.trunc()
+            };
+            units / 64.0 * unit
+        }
     }
 }
 
@@ -925,6 +1221,9 @@ impl ToTaffy<taffy::style::LengthPercentageAuto> for Length {
         match self {
             Length::Definite(length) => length.to_taffy(rem_size, scale_factor),
             Length::Auto => taffy::prelude::LengthPercentageAuto::auto(),
+            // BUBBLE: an inset or a margin has no size keyword; it is `auto`, taffy's rule for a
+            // keyword that doesn't resolve in its context.
+            Length::MaxContent => taffy::prelude::LengthPercentageAuto::auto(),
         }
     }
 }
@@ -934,6 +1233,8 @@ impl ToTaffy<taffy::style::Dimension> for Length {
         match self {
             Length::Definite(length) => length.to_taffy(rem_size, scale_factor),
             Length::Auto => taffy::prelude::Dimension::auto(),
+            // BUBBLE: measured by taffy without a space limit (`resolve_sizing_keyword`).
+            Length::MaxContent => taffy::prelude::Dimension::max_content(),
         }
     }
 }
@@ -1135,6 +1436,142 @@ impl From<Size<Pixels>> for Size<AvailableSpace> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // BUBBLE: les descendants d'un calque repartent du pixel entier de sa racine.
+    #[test]
+    fn composited_layout_starts_children_at_the_snapped_origin() {
+        for (isolated, child_left, layer_height) in [(false, 12., 20.), (true, 13., 21.)] {
+            let mut engine = TaffyLayoutEngine::new();
+            let absolute = |left, top, extent| Style {
+                position: crate::Position::Absolute,
+                inset: Edges {
+                    left: Pixels(left).into(),
+                    top: Pixels(top).into(),
+                    ..Default::default()
+                },
+                size: size(Pixels(extent).into(), Pixels(extent).into()),
+                ..Default::default()
+            };
+            let child = engine.request_layout(
+                PathHash::EMPTY,
+                &absolute(1.75, 0., 5.),
+                Pixels(16.),
+                1.,
+                &[],
+            );
+            let layer = engine.request_layout(
+                PathHash::EMPTY,
+                &absolute(10.5, 10.5, 20.6875),
+                Pixels(16.),
+                1.,
+                &[child],
+            );
+            let root = engine.request_layout(
+                PathHash::EMPTY,
+                &Style::default(),
+                Pixels(16.),
+                1.,
+                &[layer],
+            );
+            if isolated {
+                engine.isolate_layout_origin(layer);
+            }
+            engine
+                .taffy
+                .compute_layout(
+                    root.into(),
+                    TaffySize {
+                        width: TaffyAvailableSpace::Definite(100.),
+                        height: TaffyAvailableSpace::Definite(100.),
+                    },
+                )
+                .unwrap();
+            assert_eq!(engine.layout_bounds(child, 1.).origin.x, Pixels(child_left));
+            assert_eq!(
+                engine.layout_bounds(layer, 1.).size.height,
+                Pixels(layer_height)
+            );
+        }
+    }
+
+    #[test]
+    fn vertical_scroll_counts_only_overflow_reaching_the_container() {
+        use crate::Overflow;
+
+        let style = |height, overflow| Style {
+            size: size(Pixels(200.).into(), Pixels(height).into()),
+            flex_shrink: 0.,
+            overflow: Point {
+                x: overflow,
+                y: overflow,
+            },
+            ..Style::default()
+        };
+        let scale = 1.5;
+        let rem = Pixels(16.);
+        for (overflow, parent_max) in [(Overflow::Visible, 80.), (Overflow::Hidden, 0.)] {
+            let mut engine = TaffyLayoutEngine::new();
+            let rows = engine.request_layout(
+                PathHash::EMPTY,
+                &style(200., Overflow::Visible),
+                rem,
+                scale,
+                &[],
+            );
+            let inner =
+                engine.request_layout(PathHash::EMPTY, &style(60., overflow), rem, scale, &[rows]);
+            let outer = engine.request_layout(
+                PathHash::EMPTY,
+                &style(120., Overflow::Scroll),
+                rem,
+                scale,
+                &[inner],
+            );
+            engine
+                .taffy
+                .compute_layout(
+                    outer.into(),
+                    TaffySize {
+                        width: TaffyAvailableSpace::MaxContent,
+                        height: TaffyAvailableSpace::MaxContent,
+                    },
+                )
+                .expect("mise en page du défilement imbriqué");
+            assert_eq!(engine.vertical_scroll_max(inner, scale), Pixels(140.));
+            assert_eq!(engine.vertical_scroll_max(outer, scale), Pixels(parent_max));
+        }
+    }
+
+    #[test]
+    fn vertical_scroll_does_not_count_edges_in_the_same_pixel() {
+        use taffy::style::Dimension;
+
+        let style = |height| taffy::style::Style {
+            size: TaffySize {
+                width: Dimension::length(200.),
+                height: Dimension::length(height),
+            },
+            ..Default::default()
+        };
+        let mut engine = TaffyLayoutEngine::new();
+        let rows = engine.taffy.new_leaf(style(301.)).expect("lignes");
+        let outer = engine
+            .taffy
+            .new_with_children(style(300.5), &[rows])
+            .expect("conteneur");
+        engine
+            .taffy
+            .compute_layout(
+                outer,
+                TaffySize {
+                    width: TaffyAvailableSpace::MaxContent,
+                    height: TaffyAvailableSpace::MaxContent,
+                },
+            )
+            .expect("mise en page fractionnaire");
+        assert_eq!(engine.vertical_scroll_max(outer.into(), 1.), Pixels(0.));
+    }
+
     use crate::{
         AnyElement, AnyWindowHandle, AppContext as _, Context, Element, ElementId, GlobalElementId,
         InspectorElementId, InteractiveElement as _, IntoElement, ParentElement as _, Render,
@@ -1641,5 +2078,130 @@ mod tests {
             taffy_border.left,
             taffy::style::LengthPercentage::length(2.0)
         );
+    }
+
+    /// BUBBLE: en-tête de la bulle d'un PNJ : un absolu dans un parent absolu de 0 x 0, autour
+    /// d'un texte plus large que son plus long mot. En `max-content`, il a la largeur du texte
+    /// sans coupure ; en `auto`, CSS comme taffy le réduisent à la place libre, nulle, donc à son
+    /// `min-width` (Chrome : 154,3 contre 136 pour le nom du PNJ).
+    #[test]
+    fn max_content_absolute_keeps_its_line_in_an_empty_containing_block() {
+        use taffy::style_helpers::TaffyMaxContent as _;
+
+        // Texte de 120 sans coupure, 50 pour son plus long mot, 20 par ligne.
+        let text_size = |known: TaffySize<Option<f32>>,
+                         available: TaffySize<TaffyAvailableSpace>| {
+            let width = known.width.unwrap_or(match available.width {
+                TaffyAvailableSpace::MinContent => 50.,
+                TaffyAvailableSpace::MaxContent => 120.,
+                TaffyAvailableSpace::Definite(width) => width.clamp(50., 120.),
+            });
+            let height = if width < 120. { 40. } else { 20. };
+            TaffySize { width, height }
+        };
+        let header_width = |width: Length| -> f32 {
+            let mut tree: TaffyTree<()> = TaffyTree::new();
+            let text = tree
+                .new_leaf_with_context(taffy::style::Style::default(), ())
+                .expect("texte");
+            let header = Style {
+                position: crate::Position::Absolute,
+                size: Size {
+                    width,
+                    height: Length::Auto,
+                },
+                min_size: Size {
+                    width: crate::px(100.).into(),
+                    height: Length::Auto,
+                },
+                max_size: Size {
+                    width: crate::px(400.).into(),
+                    height: Length::Auto,
+                },
+                padding: Edges {
+                    top: crate::px(0.).into(),
+                    right: crate::px(20.).into(),
+                    bottom: crate::px(0.).into(),
+                    left: crate::px(20.).into(),
+                },
+                ..Style::default()
+            };
+            let header = tree
+                .new_with_children(
+                    LayoutStyle::new(&header, Pixels(16.), 1., None).to_taffy(),
+                    &[text],
+                )
+                .expect("en-tête");
+            let anchor = Style {
+                position: crate::Position::Absolute,
+                ..Style::default()
+            };
+            let anchor = tree
+                .new_with_children(
+                    LayoutStyle::new(&anchor, Pixels(16.), 1., None).to_taffy(),
+                    &[header],
+                )
+                .expect("ancre");
+            let root = Style {
+                size: Size {
+                    width: crate::px(560.).into(),
+                    height: crate::px(138.).into(),
+                },
+                ..Style::default()
+            };
+            let root = tree
+                .new_with_children(
+                    LayoutStyle::new(&root, Pixels(16.), 1., None).to_taffy(),
+                    &[anchor],
+                )
+                .expect("racine");
+            tree.compute_layout_with_measure(root, TaffySize::MAX_CONTENT, |input, _, _, style| {
+                taffy::compute_leaf_layout(input, style, |_, _| 0.0, text_size)
+            })
+            .expect("mise en page");
+            assert_eq!(tree.layout(anchor).expect("ancre").size.width, 0.);
+            tree.layout(header).expect("en-tête").size.width
+        };
+        assert_eq!(header_width(Length::MaxContent), 160.);
+        assert_eq!(header_width(Length::Auto), 100.);
+    }
+}
+
+#[cfg(test)]
+mod blink_snapping_tests {
+    use super::snap_like_blink;
+
+    #[test]
+    fn half_pixels_snap_like_blink() {
+        // « Français » de l'écran de connexion : bord droit à 159,5, que Chromium peint à 160.
+        assert_eq!(snap_like_blink(109., 50.5), (109., 160.));
+        // Les demis montent, position négative comprise ; une valeur est d'abord tronquée au
+        // 1/64 de pixel.
+        assert_eq!(snap_like_blink(-1.5, 1.), (-1., 0.));
+        assert_eq!(snap_like_blink(0.5, 0.), (1., 1.));
+        assert_eq!(snap_like_blink(10.49, 0.), (10., 10.));
+        assert_eq!(snap_like_blink(10.5 - 1. / 128., 0.), (10., 10.));
+        // Une taille de plus de 4/64 de pixel garde un pixel.
+        assert_eq!(snap_like_blink(3.2, 0.1), (3., 4.));
+        assert_eq!(snap_like_blink(3.2, 0.05), (3., 3.));
+        // Le bruit du flottant sous un demi-pixel ne le fait pas changer de côté, près de zéro
+        // comme loin de l'origine (un ulp sous 300,5) ; une vraie fraction reste tronquée.
+        assert_eq!(snap_like_blink(0., 50.499_996), (0., 51.));
+        assert_eq!(snap_like_blink(300.499_97, 0.), (301., 301.));
+        assert_eq!(snap_like_blink(1000.5 - 1. / 128., 0.), (1000., 1000.));
+    }
+
+    #[test]
+    fn neighbours_share_their_edge() {
+        // Six enfants `flex: 1` dans 101 px : chaque bord lointain retombe sur l'origine
+        // calée de l'enfant suivant, sans fente. Contrat de la fonction seule : le bord
+        // lointain se cale depuis la somme absolue, pas depuis l'origine calée plus la taille.
+        let width = 101. / 6.;
+        for index in 0..5 {
+            let origin = width * index as f32;
+            let (_, far) = snap_like_blink(origin, width);
+            let (next, _) = snap_like_blink(origin + width, width);
+            assert_eq!(far, next, "enfant {index}");
+        }
     }
 }
