@@ -15,7 +15,13 @@ mod system_notifications;
 #[cfg(feature = "screen-capture")]
 mod screen_capture;
 
+#[cfg(not(feature = "wgpu"))]
 use gpui_platform_apple::metal_renderer as renderer;
+// BUBBLE: windows drawn by wgpu (Metal through wgpu), like Windows.
+#[cfg(feature = "wgpu")]
+mod wgpu_renderer;
+#[cfg(feature = "wgpu")]
+use wgpu_renderer as renderer;
 
 pub mod metal_renderer {
     pub use gpui_platform_apple::metal_renderer::SurfaceBounds;

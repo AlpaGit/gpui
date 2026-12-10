@@ -1115,6 +1115,25 @@ impl WgpuRenderer {
         Self::new_with_target(gpu_context, window, config, None, target)
     }
 
+    /// BUBBLE: creates a renderer that presents into the `CAMetalLayer` of a macOS view.
+    /// `display` only provides the AppKit display handle, also to the recovery thread.
+    ///
+    /// # Safety
+    /// `layer` must point to a `CAMetalLayer` that stays alive until the renderer is destroyed.
+    #[cfg(target_os = "macos")]
+    pub unsafe fn new_from_layer<W>(
+        gpu_context: GpuContext,
+        display: &W,
+        layer: std::ptr::NonNull<std::ffi::c_void>,
+        config: WgpuSurfaceConfig,
+    ) -> anyhow::Result<Self>
+    where
+        W: HasDisplayHandle + std::fmt::Debug + Send + Sync + Clone + 'static,
+    {
+        let target = SurfaceTarget::CoreAnimationLayer(layer);
+        Self::new_with_target(gpu_context, display, config, None, target)
+    }
+
     #[cfg(not(target_family = "wasm"))]
     fn new_with_target<W>(
         gpu_context: GpuContext,

@@ -2323,7 +2323,15 @@ impl PlatformWindow for MacWindow {
     }
 
     fn gpu_specs(&self) -> Option<gpui::GpuSpecs> {
-        None
+        // BUBBLE: the wgpu renderer knows its adapter.
+        #[cfg(feature = "wgpu")]
+        {
+            self.0.lock().renderer.gpu_specs()
+        }
+        #[cfg(not(feature = "wgpu"))]
+        {
+            None
+        }
     }
 
     fn debug_state(&self) -> serde_json::Value {
@@ -3763,14 +3771,31 @@ extern "C" fn step(view: *mut c_void) {
             (None, FrameRequestSource::NativeCallback),
             |(at, source)| (Some(at), source),
         );
+        let (force_render, require_presentation) = renderer_frame_flags(&mut lock.renderer);
         drop(lock);
         callback(RequestFrameOptions {
+            require_presentation,
+            force_render,
             signal_at,
             signal_source,
-            ..Default::default()
         });
         window_state.lock().request_frame_callback = Some(callback);
         native_views::check_pointer_after_frame(&window_state);
+    }
+}
+
+/// BUBBLE: what the renderer asks of the frame a display link requests. With wgpu it follows
+/// the device in service first (a whole frame after a recovery, whose atlas is empty) and asks
+/// to present again a frame a surface incident skipped, as on Windows. Nothing with Metal.
+fn renderer_frame_flags(renderer: &mut renderer::Renderer) -> (bool, bool) {
+    #[cfg(feature = "wgpu")]
+    {
+        (renderer.follow_device(), renderer.present_due())
+    }
+    #[cfg(not(feature = "wgpu"))]
+    {
+        let _ = renderer;
+        (false, false)
     }
 }
 
@@ -3784,12 +3809,14 @@ fn display_link_frame(window_state: &Rc<Mutex<MacWindowState>>) {
     let Some(mut callback) = lock.request_frame_callback.take() else {
         return;
     };
+    let (force_render, require_presentation) = renderer_frame_flags(&mut lock.renderer);
     drop(lock);
     frames.begin_frame();
     callback(RequestFrameOptions {
+        require_presentation,
+        force_render,
         signal_at,
         signal_source: FrameRequestSource::NativeCallback,
-        ..Default::default()
     });
     window_state.lock().request_frame_callback = Some(callback);
     frames.end_frame();

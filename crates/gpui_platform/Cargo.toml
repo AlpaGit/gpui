@@ -20,8 +20,9 @@ default = ["multithreaded", "d3d11"]
 # Windows draws with Direct3D 11.
 d3d11 = ["gpui_platform_windows/d3d11"]
 # BUBBLE: Windows draws with wgpu (Direct3D 12, then Vulkan, then OpenGL, then WARP) instead of
-# Direct3D 11. Takes precedence over `d3d11`.
-wgpu = ["gpui_platform_windows/wgpu"]
+# Direct3D 11, which it takes precedence over; macOS draws with wgpu on Metal instead of the
+# Metal renderer.
+wgpu = ["gpui_platform_windows/wgpu", "gpui_platform_macos/wgpu"]
 # Threads in the browser: needs a nightly toolchain and a cross-origin-isolated
 # page. Off, gpui_platform_web builds on stable.
 multithreaded = ["gpui_platform_web/multithreaded"]

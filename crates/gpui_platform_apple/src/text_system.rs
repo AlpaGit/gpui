@@ -32,10 +32,10 @@ use font_kit::{
     sources::mem::MemSource,
 };
 use gpui::{
-    Bounds, DevicePixels, Font, FontFallbacks, FontFeatures, FontId, FontMetrics, FontRun,
-    FontStyle, FontWeight, GlyphId, LineLayout, Pixels, PlatformTextSystem, RenderGlyphParams,
-    Result, SUBPIXEL_VARIANTS_X, ShapedGlyph, ShapedGlyphs, ShapedRun, SharedString, Size,
-    TextRenderingMode, point, px, size, swap_rgba_pa_to_bgra,
+    Bounds, DevicePixels, Font, FontData, FontFallbacks, FontFeatures, FontId, FontMetrics,
+    FontRun, FontStyle, FontWeight, GlyphId, LineLayout, Pixels, PlatformTextSystem,
+    RenderGlyphParams, Result, SUBPIXEL_VARIANTS_X, ShapedGlyph, ShapedGlyphs, ShapedRun,
+    SharedString, Size, TextRenderingMode, point, px, size, swap_rgba_pa_to_bgra,
 };
 use gpui_util::collections::{FxHashMap, FxHashSet};
 use objc2_core_text::{CTParagraphStyle, CTParagraphStyleSetting, CTParagraphStyleSpecifier};
@@ -234,6 +234,23 @@ impl PlatformTextSystem for AppleTextSystem {
 
     fn font_metrics(&self, font_id: FontId) -> FontMetrics {
         font_kit_metrics_to_metrics(self.0.read().fonts[font_id.0].metrics())
+    }
+
+    /// BUBBLE: octets d'une police ajoutée par `add_fonts` (celles du jeu), sans copie : le jeu
+    /// rend lui-même ses textes à contour et à ombre. La police chargée ne les garde pas (ses
+    /// réglages la recréent depuis Core Text) : ils viennent de la source en mémoire, par le nom
+    /// PostScript. Une police du système n'y est pas : `None`, GPUI peint alors ses glyphes.
+    fn font_data(&self, font_id: FontId) -> Option<FontData> {
+        let state = self.0.read();
+        // Une chaîne par appel : le jeu demande chaque police une fois par scène, hors des frames.
+        let name = state.fonts.get(font_id.0)?.postscript_name()?;
+        match state.memory_source.select_by_postscript_name(&name).ok()? {
+            Handle::Memory { bytes, font_index } => Some(FontData {
+                bytes,
+                index: font_index,
+            }),
+            _ => None,
+        }
     }
 
     fn typographic_bounds(&self, font_id: FontId, glyph_id: GlyphId) -> Result<Bounds<f32>> {
