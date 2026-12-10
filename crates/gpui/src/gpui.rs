@@ -21,6 +21,8 @@ pub extern crate subsecond;
 extern crate self as gpui;
 
 pub mod colors;
+// BUBBLE: coûts des images pour le relevé de scène du jeu.
+pub mod frame_costs;
 pub mod prelude;
 pub mod profiler;
 
@@ -38,6 +40,9 @@ mod executor;
 mod geometry;
 mod gestures;
 mod global;
+// BUBBLE: teinte, filtres de couleur et transformation des images (design system du jeu).
+mod cursor_image;
+mod image_effects;
 mod input;
 mod inspector;
 mod interactive;
@@ -127,6 +132,9 @@ pub use gpui_macros::{
 };
 pub use gpui_shared_string::*;
 pub use gpui_util::arc_cow::ArcCow;
+// BUBBLE: `ColorMatrix`, `ImageEffects`.
+pub use cursor_image::{CursorImage, CursorImageKey, HoverCursor};
+pub use image_effects::*;
 pub use input::*;
 pub use inspector::*;
 pub use interactive::*;
@@ -143,7 +151,8 @@ pub use style::*;
 pub use styled::*;
 pub use subscription::*;
 pub use svg_renderer::*;
-pub use taffy::{AvailableSpace, LayoutId};
+// BUBBLE: `snap_like_blink` sert aussi au calage des images d'un `img` (`bubble-ui`).
+pub use taffy::{AvailableSpace, LayoutId, snap_like_blink};
 pub use text_system::*;
 pub use util::{FutureExt, Timeout};
 pub use view::*;
@@ -235,9 +244,13 @@ pub trait AppContext {
         T: 'static;
 
     /// Spawn a future on a background thread
-    fn background_spawn<R>(&self, future: impl Future<Output = R> + Send + 'static) -> Task<R>
+    // BUBBLE: `MaybeSend` (`Send` hors du WASM mono-fil).
+    fn background_spawn<R>(
+        &self,
+        future: impl Future<Output = R> + crate::MaybeSend + 'static,
+    ) -> Task<R>
     where
-        R: Send + 'static;
+        R: crate::MaybeSend + 'static;
 
     /// Read a global from this app context
     fn read_global<G, R>(&self, callback: impl FnOnce(&G, &App) -> R) -> R

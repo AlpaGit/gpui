@@ -5,6 +5,8 @@ use crate::{
     StyleRefinement, TextStyle, WeakEntity,
 };
 use crate::{Empty, Window};
+// BUBBLE: découpe arrondie héritée, dans la clé de cache d'une vue.
+use crate::RoundedClipShape;
 use anyhow::Result;
 use gpui_util::collections::FxHashSet;
 use refineable::Refineable;
@@ -326,6 +328,14 @@ struct ViewElementCacheKey {
     content_mask: ContentMask<Pixels>,
     text_style: TextStyle,
     opacity: f32,
+    /// BUBBLE: conteneurs arrondis qui peuvent couper la vue (`Window::cutting_rounded_clips`).
+    /// Les primitives rejouées reprennent leurs clips de la frame d'avant par valeur
+    /// (`Scene::replay`) : si l'un de ces arrondis a changé, la vue se redessine.
+    rounded_clips: smallvec::SmallVec<[RoundedClipShape; 4]>,
+    /// BUBBLE: vrai si la dernière peinture s'est faite dans `Window::with_opacity_layer`. Les
+    /// indices de `paint_range` ne visent alors pas la scène racine (et le texte doit être
+    /// redessiné hors sous-pixel) : le prépaint suivant ne réutilise pas le cache.
+    in_opacity_layer: bool,
 }
 
 #[cfg(not(gpui_hot_reload))]
@@ -538,6 +548,8 @@ fn prepaint_view(
                 let content_mask = window.content_mask();
                 let text_style = window.text_style();
                 let opacity = window.element_opacity();
+                // BUBBLE: voir `ViewElementCacheKey::rounded_clips`.
+                let rounded_clips = window.cutting_rounded_clips();
 
                 // Opacity is compared by bits so that a NaN opacity still matches itself
                 // and the view keeps using its cache.
@@ -546,6 +558,8 @@ fn prepaint_view(
                     && element_state.cache_key.content_mask == content_mask
                     && element_state.cache_key.text_style == text_style
                     && element_state.cache_key.opacity.to_bits() == opacity.to_bits()
+                    && element_state.cache_key.rounded_clips == rounded_clips
+                    && !element_state.cache_key.in_opacity_layer
                     && !window.dirty_views.contains(&entity_id)
                     && !window.refreshing
                 {
@@ -582,6 +596,8 @@ fn prepaint_view(
                             content_mask,
                             text_style,
                             opacity,
+                            rounded_clips,
+                            in_opacity_layer: false,
                         },
                     },
                 )
@@ -622,6 +638,15 @@ fn paint_view(
 
                     let paint_start = window.paint_index();
                     let opacity = window.element_opacity();
+                    // BUBBLE: comme l'opacité, les arrondis de la peinture peuvent différer de
+                    // ceux du prépaint (style de survol d'un ancêtre, connu seulement après le
+                    // test de la souris). La clé retient ce qui a été peint.
+                    let rounded_clips = window.cutting_rounded_clips();
+                    // BUBBLE: dans un calque d'opacité, `paint_index` indexe la sous-scène et
+                    // non la scène racine : on ne garde jamais ce `paint_range` en cache et,
+                    // sur la première frame d'entrée en calque, on demande un redessin pour
+                    // repeindre le texte hors sous-pixel.
+                    let in_opacity_layer = window.in_opacity_layer();
 
                     // Prepaint can only predict the opacity paint applies: an ancestor's
                     // hover or drag-over style depends on this frame's hit test, which
@@ -635,15 +660,34 @@ fn paint_view(
                         element_state.accessed_entities.extend(accessed_entities);
                         window.refreshing = refreshing;
                         element_state.cache_key.opacity = opacity;
+                        element_state.cache_key.rounded_clips = rounded_clips;
+                        element_state.cache_key.in_opacity_layer = in_opacity_layer;
                     } else {
                         window.reuse_paint(element_state.paint_range.clone());
                         if element_state.cache_key.opacity.to_bits() != opacity.to_bits() {
                             window.request_animation_frame();
                         }
+                        // BUBBLE: rejouée sous d'autres arrondis que ceux de son dernier
+                        // dessin, la vue montre un arc périmé pour cette frame : elle est
+                        // redessinée à la suivante. Une demande de frame ne suffirait pas, le
+                        // prépaint suivant peut prédire encore les anciens arrondis.
+                        if element_state.cache_key.rounded_clips != rounded_clips {
+                            cx.notify(entity_id);
+                        }
+                        // BUBBLE: entrée en calque d'opacité depuis une frame opaque en cache :
+                        // la prochaine frame redessine la vue directement dans le calque.
+                        if in_opacity_layer {
+                            element_state.cache_key.in_opacity_layer = true;
+                            cx.notify(entity_id);
+                        }
                     }
 
-                    let paint_end = window.paint_index();
-                    element_state.paint_range = paint_start..paint_end;
+                    element_state.paint_range = if in_opacity_layer {
+                        PaintIndex::default()..PaintIndex::default()
+                    } else {
+                        let paint_end = window.paint_index();
+                        paint_start..paint_end
+                    };
 
                     ((), element_state)
                 },

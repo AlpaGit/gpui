@@ -30,6 +30,12 @@ use crate::{
 
 use crate::gestures::{GestureTuning, RecognizedTouchGesture, TouchGestureRecognizer};
 use crate::interactive::TouchEvent;
+// BUBBLE: application cursor images share standard cursor hit testing.
+use crate::{CursorImage, HoverCursor};
+// BUBBLE: images teintées ou transformées.
+use crate::{ImageEffects, PolychromeEffectSprite};
+// BUBBLE: découpe arrondie héritée.
+use crate::{MAX_ROUNDED_CLIP_DEPTH, Primitive, RoundedClipShape};
 use anyhow::{Context as _, Result, anyhow};
 use derive_more::{Deref, DerefMut};
 use futures::channel::oneshot;
@@ -72,7 +78,9 @@ use uuid::Uuid;
 
 pub(crate) mod a11y;
 mod native_view;
+mod opening_draws;
 mod prompts;
+pub use opening_draws::{OpeningDrawSummary, OpeningDraws, OpeningRasterPeak};
 
 pub use a11y::A11ySubtreeBuilder;
 use native_view::NativeViewState;
@@ -753,7 +761,8 @@ pub(crate) type AnyMouseListener =
 #[derive(Clone)]
 pub(crate) struct CursorStyleRequest {
     pub(crate) hitbox_id: Option<HitboxId>,
-    pub(crate) style: CursorStyle,
+    // BUBBLE: carry image cursors through the same paint order.
+    pub(crate) cursor: HoverCursor,
 }
 
 #[derive(Default, Eq, PartialEq)]
@@ -1076,6 +1085,15 @@ pub(crate) struct Frame {
     pub(crate) tab_stops: TabStopMap,
 }
 
+/// BUBBLE: un conteneur à coins arrondis qui découpe ses descendants, sur la pile de la
+/// fenêtre (`Window::with_rounded_content_mask`).
+pub(crate) struct RoundedClipFrame {
+    shape: RoundedClipShape,
+    /// Indice dans la table de la scène en construction (`Scene::rounded_clips`) ; 0 tant
+    /// qu'aucune primitive n'a besoin de ce clip.
+    index: u32,
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct PrepaintStateIndex {
     hitboxes_index: usize,
@@ -1167,16 +1185,16 @@ impl Frame {
         }
     }
 
-    pub(crate) fn cursor_style(&self, window: &Window) -> Option<CursorStyle> {
+    pub(crate) fn cursor_style(&self, window: &Window) -> Option<HoverCursor> {
         self.cursor_styles
             .iter()
             .rev()
             .fold_while(None, |style, request| match request.hitbox_id {
-                None => Done(Some(request.style)),
+                None => Done(Some(request.cursor)),
                 Some(hitbox_id) => Continue(style.or_else(|| {
                     hitbox_id
                         .is_hovered_ignoring_last_input(window)
-                        .then_some(request.style)
+                        .then_some(request.cursor)
                 })),
             })
             .into_inner()
@@ -1509,6 +1527,8 @@ impl WindowGlyphCache {
         Ok((raster_bounds, tile))
     }
 }
+// BUBBLE: Le booléen de retour garde le rappel tant que son panneau attend.
+type PresentationCallback = Box<dyn FnMut(&mut App, bool) -> bool>;
 
 /// Holds the state for a specific window.
 pub struct Window {
@@ -1541,6 +1561,14 @@ pub struct Window {
     pub(crate) element_offset_stack: Vec<Point<Pixels>>,
     pub(crate) element_opacity: f32,
     pub(crate) content_mask_stack: Vec<ContentMask<Pixels>>,
+    /// BUBBLE: conteneurs arrondis qui découpent, du plus lointain au plus proche, poussés avec
+    /// leur rectangle de `content_mask_stack`. Un `Vec` de la fenêtre, gardé d'une frame à
+    /// l'autre : il n'alloue qu'au premier emboîtement plus profond.
+    pub(crate) rounded_clip_stack: Vec<RoundedClipFrame>,
+    /// BUBBLE: profondeur des calques d'opacité en cours (`Window::with_opacity_layer`) : tant
+    /// qu'elle est non nulle, la cible est une texture transparente où le texte sous-pixel
+    /// (qui n'écrit pas le canal alpha) est remplacé par l'anticrénelage en niveaux de gris.
+    opacity_layer_depth: usize,
     pub(crate) requested_autoscroll: Option<Bounds<Pixels>>,
     /// The [`TextInputConfiguration`] most recently forwarded to the platform
     /// window, so that only actual changes are forwarded (reconfiguring a live
@@ -1549,6 +1577,10 @@ pub struct Window {
     focused_text_input: Option<FocusId>,
     pub(crate) image_cache_stack: Vec<AnyImageCache>,
     pub(crate) rendered_frame: Frame,
+    // BUBBLE: rappels ponctuels des vues en attente de leur première présentation.
+    after_present: Vec<PresentationCallback>,
+    diagnostic_id: u64,
+    opening_draws: opening_draws::OpeningDrawWatches,
     pub(crate) next_frame: Frame,
     next_hitbox_id: HitboxId,
     native_views: Vec<std::rc::Weak<NativeViewState>>,
@@ -1556,6 +1588,8 @@ pub struct Window {
     pub(crate) next_tooltip_id: TooltipId,
     pub(crate) tooltip_bounds: Option<TooltipBounds>,
     pub(crate) next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>>,
+    // BUBBLE: les vues animées attendent la prochaine image de la plateforme.
+    next_frame_views: Rc<RefCell<FxHashSet<EntityId>>>,
     pub(crate) dirty_views: FxHashSet<EntityId>,
     focus_listeners: SingleSubscriberSet<AnyWindowFocusListener>,
     pub(crate) focus_lost_listeners: SingleSubscriberSet<AnyObserver>,
@@ -1563,6 +1597,14 @@ pub struct Window {
     default_prevented: bool,
     mouse_position: Point<Pixels>,
     mouse_hit_test: HitTest,
+    /// BUBBLE: zone de contrôle sous la souris ([`Window::refresh_window_control_area`]), lue
+    /// par le `WM_NCHITTEST` de Windows sans emprunter l'`App` : ce message arrive aussi pendant
+    /// un dessin ou une présentation, quand l'`App` est déjà emprunté. `Rc` : partagé avec ce
+    /// rappel sur le fil de l'UI ; une copie par rappel ne suivrait pas la fenêtre.
+    window_control_area: Rc<Cell<Option<WindowControlArea>>>,
+    // BUBBLE: cursor of an application-owned left-button gesture, independent of paint.
+    pointer_gesture_cursor: Option<CursorStyle>,
+    pointer_hover_cursor: Option<CursorStyle>,
     modifiers: Modifiers,
     capslock: Capslock,
     scale_factor: f32,
@@ -1572,6 +1614,10 @@ pub struct Window {
     pub(crate) button_layout_observers: SingleSubscriberSet<AnyObserver>,
     active: Rc<Cell<bool>>,
     visibility: WindowVisibility,
+    // BUBBLE: réglages lus par le pacer avec l'état thermique, sur le fil de l'interface.
+    frame_rate_limits: Option<FrameRateLimits>,
+    #[cfg(any(test, feature = "profiler"))]
+    frame_pacing_active_override: Option<bool>,
     pub(crate) visibility_observers:
         SingleSubscriberSet<Box<dyn FnMut(WindowVisibility, &mut Window, &mut App) -> bool>>,
     hovered: Rc<Cell<bool>>,
@@ -1579,6 +1625,11 @@ pub struct Window {
     /// The rendered scene's [`Scene::animation_frame_interval`]. While it is
     /// `Some`, the scene must keep being presented even when nothing is redrawn.
     scene_animation_interval: Rc<Cell<Option<Duration>>>,
+    /// BUBBLE: présentation qui peut attendre ([`Window::request_present_relaxed`]).
+    relaxed_present: Rc<RelaxedPresent>,
+    /// BUBBLE: numéro du passage de l'image ([`Window::frame_serial`]), avancé par la fermeture
+    /// `on_request_frame`.
+    frame_serial: Rc<Cell<u64>>,
     /// Tracks recent input event timestamps to determine if input is arriving at a high rate.
     /// Used to selectively enable VRR optimization only when input rate exceeds 60fps.
     pub(crate) input_rate_tracker: Rc<RefCell<InputRateTracker>>,
@@ -1630,6 +1681,26 @@ pub(crate) struct InputRateTracker {
 
 const FRAME_INTERVAL_TOLERANCE: Duration = Duration::from_millis(1);
 
+/// BUBBLE: plafonds de rendu d'une fenêtre. `Copy` pour lire les deux intervalles
+/// depuis le callback de frame sans autre propriétaire.
+#[derive(Clone, Copy, Debug)]
+pub struct FrameRateLimits {
+    /// Intervalle minimal dans tous les états. `None` laisse la cadence de la plateforme.
+    pub foreground: Option<Duration>,
+    /// Intervalle minimal supplémentaire sans focus ou avec une surface cachée.
+    pub background: Option<Duration>,
+}
+
+impl FrameRateLimits {
+    fn minimum_interval(self, active: bool, visible: bool) -> Option<Duration> {
+        if active && visible {
+            self.foreground
+        } else {
+            self.foreground.max(self.background)
+        }
+    }
+}
+
 /// Keeps throttled frames on a stable cadence despite callback delivery jitter.
 #[derive(Default)]
 struct FramePacer {
@@ -1637,22 +1708,34 @@ struct FramePacer {
 }
 
 impl FramePacer {
-    fn should_defer(&mut self, now: Instant, minimum_interval: Option<Duration>) -> bool {
+    fn should_defer(
+        &mut self,
+        now: Instant,
+        minimum_interval: Option<Duration>,
+        display_interval: Option<Duration>,
+    ) -> bool {
         if let Some(interval) = minimum_interval
             && let Some(last_frame) = self.last_frame
         {
             let deadline = last_frame + interval;
-            if now + FRAME_INTERVAL_TOLERANCE < deadline {
+            // A user limit can fall between two display ticks. Pick the closer tick and
+            // keep the unrounded deadline so fractional intervals do not lose a tick
+            // on every frame. Without a known refresh period, tolerate dispatch jitter only.
+            let (tolerance, maximum_delay) = display_interval
+                .map_or((FRAME_INTERVAL_TOLERANCE, interval / 4), |refresh| {
+                    ((refresh / 2).min(interval / 2), refresh.max(interval / 4))
+                });
+            if now + tolerance < deadline {
                 return true;
             }
-            // Correct small dispatch delays without shifting subsequent deadlines,
-            // but bound the correction to a quarter interval. Larger delays restart
-            // the cadence so recovery cannot produce closely spaced catch-up frames.
-            self.last_frame = Some(if now.saturating_duration_since(deadline) <= interval / 4 {
-                deadline
-            } else {
-                now
-            });
+            // Larger delays restart the cadence without accumulating frames to catch up.
+            self.last_frame = Some(
+                if now.saturating_duration_since(deadline) <= maximum_delay {
+                    deadline
+                } else {
+                    now
+                },
+            );
         } else {
             self.last_frame = Some(now);
         }
@@ -1660,10 +1743,131 @@ impl FramePacer {
     }
 }
 
+/// BUBBLE: attente au plus d'une présentation qui peut attendre
+/// ([`Window::request_present_relaxed`]) : une image à 60 Hz, moins une marge. Sur un écran à
+/// 60 Hz, elle part donc à l'image suivante ; plus rapide, avec la prochaine image de la carte.
+const RELAXED_PRESENT_WAIT: Duration = Duration::from_millis(16);
+
+/// BUBBLE: état partagé d'une présentation qui peut attendre
+/// ([`Window::request_present_relaxed`]). Planifie un unique réveil différé sur l'exécuteur de
+/// fond à `since + RELAXED_PRESENT_WAIT`, sans réarmer la plateforme à chaque battement matériel
+/// tant que l'échéance n'est pas atteinte.
+struct RelaxedPresent {
+    since: Cell<Option<Instant>>,
+    wake_scheduled: Cell<bool>,
+    background: crate::BackgroundExecutor,
+    foreground: crate::ForegroundExecutor,
+    handle: AnyWindowHandle,
+    cx: crate::AsyncApp,
+}
+
+impl RelaxedPresent {
+    fn new(handle: AnyWindowHandle, cx: &App) -> Rc<Self> {
+        Rc::new(Self {
+            since: Cell::new(None),
+            wake_scheduled: Cell::new(false),
+            background: cx.background_executor().clone(),
+            foreground: cx.foreground_executor().clone(),
+            handle,
+            cx: cx.to_async(),
+        })
+    }
+
+    fn request(self: &Rc<Self>) {
+        if self.since.get().is_none() {
+            self.since.set(Some(self.background.now()));
+        }
+        if self.wake_scheduled.replace(true) {
+            return;
+        }
+        // BUBBLE: référence faible pour ne pas prolonger la vie d'une fenêtre fermée.
+        let weak = Rc::downgrade(self);
+        self.foreground
+            .spawn(async move {
+                loop {
+                    let Some(relaxed) = weak.upgrade() else {
+                        return;
+                    };
+                    let Some(since) = relaxed.since.get() else {
+                        relaxed.wake_scheduled.set(false);
+                        return;
+                    };
+                    let elapsed = relaxed.background.now().saturating_duration_since(since);
+                    let remaining = RELAXED_PRESENT_WAIT.saturating_sub(elapsed);
+                    if !remaining.is_zero() {
+                        let timer = relaxed.background.timer(remaining);
+                        drop(relaxed);
+                        timer.await;
+                        continue;
+                    }
+                    relaxed.wake_scheduled.set(false);
+                    let handle = relaxed.handle;
+                    let mut cx = relaxed.cx.clone();
+                    drop(relaxed);
+                    let _ = handle.update(&mut cx, |_, window, _| {
+                        window.platform_window.schedule_frame();
+                        window.invalidator.wake_platform();
+                    });
+                    return;
+                }
+            })
+            .detach();
+    }
+
+    fn is_due(&self) -> bool {
+        self.since.get().is_some_and(|since| {
+            self.background.now().saturating_duration_since(since) >= RELAXED_PRESENT_WAIT
+        })
+    }
+
+    fn clear(&self) {
+        self.since.set(None);
+    }
+}
+
+/// BUBBLE: ce qu'une image demande, relevé après ses rappels `on_next_frame` ([`frame_work`]).
+#[derive(Clone, Copy, Debug)]
+struct FrameNeeds {
+    /// La fenêtre est sale : une vue notifiée, un `refresh`.
+    dirty: bool,
+    /// La plateforme force le rendu (device refait, redimensionnement du navigateur).
+    force_render: bool,
+    /// La plateforme redemande la présentation (image ratée de la surface).
+    require_presentation: bool,
+    /// Une scène dessinée attend d'être présentée, ou une présentation seule est demandée
+    /// ([`Window::request_present`]).
+    needs_present: bool,
+    /// Saisie rapide : l'image continue d'être présentée (`InputRateTracker`).
+    high_rate_input: bool,
+}
+
+/// BUBBLE: le travail d'une image ([`frame_work`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FrameWork {
+    /// Dessiner toute la fenêtre, puis présenter.
+    Draw,
+    /// Présenter de nouveau la dernière scène dessinée, sans dessin.
+    Present,
+    /// Rien.
+    Idle,
+}
+
+/// BUBBLE: la décision de l'amont (`should_draw`, puis `needs_present`), sortie pour les tests :
+/// le dessin l'emporte sur la présentation seule. Une invalidation de l'image, même posée par un
+/// rappel lancé après une demande de présentation, la fait dessiner en entier.
+fn frame_work(needs: FrameNeeds) -> FrameWork {
+    if needs.dirty || needs.force_render {
+        FrameWork::Draw
+    } else if needs.require_presentation || needs.needs_present || needs.high_rate_input {
+        FrameWork::Present
+    } else {
+        FrameWork::Idle
+    }
+}
+
 fn minimum_frame_interval(
     should_throttle: bool,
-    inactive_without_high_rate_input: bool,
-    inactive_frame_interval: Option<Duration>,
+    requested_frame_interval: Option<Duration>,
     low_power_frame_interval: Option<Duration>,
     thermal_frame_interval: Option<Duration>,
     thermal_state: ThermalState,
@@ -1674,7 +1878,7 @@ fn minimum_frame_interval(
     }
 
     [
-        inactive_frame_interval.filter(|_| inactive_without_high_rate_input),
+        requested_frame_interval,
         low_power_frame_interval.filter(|_| power_mode == crate::PowerMode::LowPower),
         thermal_frame_interval.filter(|_| {
             matches!(
@@ -1860,7 +2064,7 @@ impl PendingInputTimeout {
 
 #[derive(Default, Debug)]
 struct PendingInput {
-    keystrokes: SmallVec<[Keystroke; 1]>,
+    keystrokes: crate::PendingKeystrokes, // BUBBLE: garde la position jusqu’au rejeu.
     focus: Option<FocusId>,
     timeout: Option<PendingInputTimeout>,
 }
@@ -1940,6 +2144,7 @@ impl Window {
             is_movable,
             app_owns_titlebar_drag,
             inactive_frame_interval,
+            frame_rate_limits,
             low_power_frame_interval,
             thermal_frame_interval,
             is_resizable,
@@ -1987,6 +2192,8 @@ impl Window {
             handle,
             WindowParams {
                 bounds: window_bounds.get_bounds(),
+                #[cfg(windows)]
+                window_background,
                 titlebar,
                 kind,
                 is_movable,
@@ -2029,7 +2236,16 @@ impl Window {
         let hovered = Rc::new(Cell::new(platform_window.is_hovered()));
         let needs_present = Rc::new(Cell::new(false));
         let scene_animation_interval = Rc::new(Cell::new(None::<Duration>));
+        // BUBBLE: zone de contrôle sous la souris ([`Window::refresh_window_control_area`]).
+        let window_control_area = Rc::new(Cell::new(None));
+        // BUBBLE: présentation différée ([`Window::request_present_relaxed`]).
+        let relaxed_present = RelaxedPresent::new(handle, cx);
+        // BUBBLE: numéro d'image ([`Window::frame_serial`]).
+        let frame_serial = Rc::new(Cell::new(0_u64));
         let next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>> = Default::default();
+        // BUBBLE: un ensemble partagé avec le rappel de la plateforme, alloué une fois
+        // par fenêtre car le rappel survit à ce constructeur. Sa capacité est réutilisée.
+        let next_frame_views: Rc<RefCell<FxHashSet<EntityId>>> = Default::default();
         let input_rate_tracker = Rc::new(RefCell::new(InputRateTracker::default()));
 
         platform_window
@@ -2192,10 +2408,14 @@ impl Window {
         platform_window.on_request_frame(Box::new({
             let mut cx = cx.to_async();
             let invalidator = invalidator.clone();
-            let active = active.clone();
             let needs_present = needs_present.clone();
             let scene_animation_interval = scene_animation_interval.clone();
+            // BUBBLE: présentation différée ([`Window::request_present_relaxed`]).
+            let relaxed_present = Rc::clone(&relaxed_present);
+            // BUBBLE: numéro d'image ([`Window::frame_serial`]).
+            let frame_serial = frame_serial.clone();
             let next_frame_callbacks = next_frame_callbacks.clone();
+            let next_frame_views = Rc::clone(&next_frame_views);
             let input_rate_tracker = input_rate_tracker.clone();
             let mut deferred_force_render = false;
             let mut frame_pacer = FramePacer::default();
@@ -2240,52 +2460,85 @@ impl Window {
                 let force_render =
                     mem::take(&mut deferred_force_render) || request_frame_options.force_render;
 
-                let power_state = handle
-                    .update(&mut cx, |_, _, cx| (cx.thermal_state(), cx.power_mode()))
-                    .with_context(|| {
-                        format!(
-                            "reading power state for frame request for window {:?}",
-                            handle.window_id()
-                        )
-                    })
-                    .log_err();
-
                 // Keep presenting briefly after high-rate input to prevent display
                 // underclocking, but subject to the same power limits as redraws.
                 let high_rate_input = input_rate_tracker.borrow_mut().is_high_rate();
                 let has_next_frame_callbacks = !next_frame_callbacks.borrow().is_empty();
+                let has_next_frame_views = !next_frame_views.borrow().is_empty();
+                // BUBBLE: une présentation différée ne demande une image qu'une fois échue.
+                let relaxed_due = relaxed_present.is_due();
                 let has_demand_besides_animation = invalidator.is_dirty()
                     || force_render
                     || has_next_frame_callbacks
+                    || has_next_frame_views
                     || request_frame_options.require_presentation
                     || needs_present.get()
+                    || relaxed_due
                     || high_rate_input;
                 let has_frame_demand =
                     has_demand_besides_animation || scene_animation_interval.get().is_some();
 
+                // BUBBLE: récupérer les plafonds et l'état de la fenêtre avec l'état
+                // d'alimentation, uniquement lorsqu'il y a du travail.
+                let frame_state = if has_frame_demand {
+                    handle
+                        .update(&mut cx, |_, window, cx| {
+                            (
+                                window.frame_rate_limits,
+                                window.frame_pacing_active(),
+                                window.is_visible(),
+                                cx.thermal_state(),
+                                cx.power_mode(),
+                                window
+                                    .frame_rate_limits
+                                    .and_then(|_| window.refresh_interval(cx)),
+                            )
+                        })
+                        .log_err()
+                } else {
+                    None
+                };
                 let should_throttle = !request_frame_options.require_presentation;
-                let inactive_without_high_rate_input =
-                    should_throttle && !active.get() && !high_rate_input;
-                let (thermal_state, power_mode) =
-                    power_state.unwrap_or((ThermalState::Nominal, crate::PowerMode::Unknown));
+                let (limits, active, visible, thermal_state, power_mode, display_interval) =
+                    frame_state.unwrap_or((
+                        None,
+                        true,
+                        true,
+                        ThermalState::Nominal,
+                        crate::PowerMode::Unknown,
+                        None,
+                    ));
+                let requested_frame_interval = limits.map_or_else(
+                    || inactive_frame_interval.filter(|_| !active && !high_rate_input),
+                    |limits| limits.minimum_interval(active, visible),
+                );
                 let min_frame_interval = minimum_frame_interval(
                     should_throttle,
-                    inactive_without_high_rate_input,
-                    inactive_frame_interval,
+                    requested_frame_interval,
                     low_power_frame_interval,
                     thermal_frame_interval,
                     thermal_state,
                     power_mode,
                 );
+                // Keep the original conservative pacing for a stricter power or thermal limit.
+                let display_interval = display_interval.filter(|_| {
+                    requested_frame_interval.is_some()
+                        && requested_frame_interval == min_frame_interval
+                });
                 let animation_frame_interval = scene_animation_interval
                     .get()
                     .filter(|interval| !has_demand_besides_animation && !interval.is_zero());
                 let min_frame_interval = min_frame_interval.max(animation_frame_interval);
 
-                let now = Instant::now();
                 // Idle display-link ticks must neither consume a frame slot nor
                 // wake a demand-driven frame source.
-                if has_frame_demand && frame_pacer.should_defer(now, min_frame_interval) {
+                if has_frame_demand
+                    && frame_pacer.should_defer(
+                        Instant::now(),
+                        min_frame_interval,
+                        display_interval,
+                    )
+                {
                     // Don't lose a pending forced render to throttling.
                     deferred_force_render |= force_render;
                     // Deferred by throttling: ask demand-driven platforms to retry.
@@ -2319,10 +2572,12 @@ impl Window {
                             && animation_frame_interval == min_frame_interval
                         {
                             profiler::journal::FrameSkipReason::AnimationFrameRateLimit
-                        } else if inactive_without_high_rate_input
-                            && inactive_frame_interval == min_frame_interval
-                        {
-                            profiler::journal::FrameSkipReason::InactiveFrameRateLimit
+                        } else if requested_frame_interval == min_frame_interval {
+                            if limits.is_some() {
+                                profiler::journal::FrameSkipReason::UserFrameRateLimit
+                            } else {
+                                profiler::journal::FrameSkipReason::InactiveFrameRateLimit
+                            }
                         } else if power_mode == crate::PowerMode::LowPower
                             && low_power_frame_interval == min_frame_interval
                         {
@@ -2351,13 +2606,28 @@ impl Window {
                         .log_err();
                 }
 
-                let should_draw = invalidator.is_dirty() || force_render;
-                let needs_present = request_frame_options.require_presentation
-                    || needs_present.get()
-                    || scene_animation_interval.get().is_some()
-                    || high_rate_input;
-                if should_draw {
-                    measure("frame duration", || {
+                // BUBBLE: une présentation qui peut attendre part avec la prochaine image qui
+                // présente de toute façon, ou seule passé `RELAXED_PRESENT_WAIT`.
+                let relaxed_due = relaxed_present.is_due();
+                let presenting = needs_present.get() || request_frame_options.require_presentation;
+                let has_next_frame_views = !next_frame_views.borrow().is_empty();
+                let needs_draw = invalidator.is_dirty() || has_next_frame_views;
+                if relaxed_due && !presenting && !needs_draw && !force_render {
+                    crate::frame_costs::record_relaxed_alone();
+                }
+                // BUBBLE: décision pure ([`frame_work`]), lue après les rappels. Une scène animée
+                // se présente de nouveau sans être redessinée.
+                let work = frame_work(FrameNeeds {
+                    dirty: needs_draw,
+                    force_render,
+                    require_presentation: request_frame_options.require_presentation,
+                    needs_present: needs_present.get()
+                        || relaxed_due
+                        || scene_animation_interval.get().is_some(),
+                    high_rate_input,
+                });
+                match work {
+                    FrameWork::Draw => measure("frame duration", || {
                         handle
                             .update(&mut cx, |_, window, cx| {
                                 #[cfg(feature = "profiler")]
@@ -2369,9 +2639,24 @@ impl Window {
                                     // atlas tile references after a GPU device recovery.
                                     window.refresh();
                                 }
+                                // BUBBLE: le prochain dessin cadencé invalide les vues animées.
+                                if has_next_frame_views {
+                                    let mut views = window.next_frame_views.borrow_mut();
+                                    let mut inner = window.invalidator.inner.borrow_mut();
+                                    if inner.dirty_views.is_empty() {
+                                        // Échange les buffers pour éviter de rehacher les vues.
+                                        mem::swap(&mut inner.dirty_views, &mut *views);
+                                    } else {
+                                        inner.dirty_views.extend(views.drain());
+                                    }
+                                }
+                                // BUBBLE: durée du dessin pour le relevé de scène.
+                                let draw_started = Instant::now();
                                 let arena_clear_needed = window.draw(cx);
+                                crate::frame_costs::record_draw(draw_started.elapsed());
                                 window.advance_scene_animations(cx);
-                                window.present();
+                                // BUBBLE: donne aux rappels de présentation accès à leur vue.
+                                window.present(cx);
                                 arena_clear_needed.clear(cx);
                             })
                             .with_context(|| {
@@ -2381,55 +2666,56 @@ impl Window {
                                 )
                             })
                             .log_err();
-                    })
-                } else if needs_present {
-                    handle
-                        .update(&mut cx, |_, window, cx| {
-                            window.advance_scene_animations(cx);
-                            window.present();
-                        })
-                        .with_context(|| {
-                            format!("presenting frame for window {:?}", handle.window_id())
-                        })
-                        .log_err();
+                    }),
+                    FrameWork::Present => {
+                        handle
+                            // BUBBLE: même contrat pour la resoumission d'une scène.
+                            .update(&mut cx, |_, window, cx| {
+                                window.advance_scene_animations(cx);
+                                window.present(cx);
+                            })
+                            .with_context(|| {
+                                format!("presenting frame for window {:?}", handle.window_id())
+                            })
+                            .log_err();
+                    }
+                    FrameWork::Idle => {}
                 }
 
-                handle
-                    .update(&mut cx, |_, window, _| {
-                        if window.invalidator.is_dirty()
-                            || !window.next_frame_callbacks.borrow().is_empty()
-                            || window.scene_animation_interval.get().is_some()
-                        {
-                            window.platform_window.schedule_frame();
-                        }
-                    })
-                    .with_context(|| {
-                        format!(
-                            "scheduling follow-up frame for window {:?}",
-                            handle.window_id()
-                        )
-                    })
-                    .log_err();
-
-                // Platforms that stop requesting frames for idle windows only
-                // deliver another request after a wakeup. If demand remains
-                // after this frame (the window was re-invalidated mid-draw, or
-                // animations scheduled next-frame callbacks), re-arm the frame
-                // source explicitly.
+                // Re-arm demand-driven platforms when a draw has left work for the next frame,
+                // or the scene keeps animating.
                 if invalidator.is_dirty()
                     || !next_frame_callbacks.borrow().is_empty()
+                    || !next_frame_views.borrow().is_empty()
                     || scene_animation_interval.get().is_some()
                 {
+                    handle
+                        .update(&mut cx, |_, window, _| {
+                            window.platform_window.schedule_frame();
+                        })
+                        .with_context(|| {
+                            format!(
+                                "scheduling follow-up frame for window {:?}",
+                                handle.window_id()
+                            )
+                        })
+                        .log_err();
                     invalidator.wake_platform();
                 }
+                // BUBBLE: `work` à la place de `should_draw` de l'amont, même sens.
                 #[cfg(feature = "profiler")]
-                if !should_draw {
+                if work != FrameWork::Draw {
                     profiler::journal::record_frame_skipped(
                         window_id,
                         Instant::now(),
                         profiler::journal::FrameSkipReason::NoRenderNeeded,
                     );
                 }
+                // BUBBLE: le passage de cette image est fini. Ses rappels et son dessin ont lu le
+                // même numéro ; tout dessin d'après en lit un autre, celui de l'image suivante
+                // comme un dessin hors image (touche sur une fenêtre sale, appui, ouverture de
+                // fenêtre). Une image retenue ou différée est sortie plus haut, sans rappel.
+                frame_serial.set(frame_serial.get().wrapping_add(1));
             }
         }));
         invalidator.set_platform_waker(platform_window.frame_waker());
@@ -2591,27 +2877,12 @@ impl Window {
                     .unwrap_or(DispatchEventResult::default())
             })
         });
+        // BUBBLE: lit la zone gardée par la fenêtre au lieu d'emprunter l'`App` : Windows envoie
+        // `WM_NCHITTEST` pendant un `update` (dessin, présentation), où l'emprunt échouait et
+        // rendait `None` en journalisant une erreur toutes les 16 ms.
         platform_window.on_hit_test_window_control({
-            let mut cx = cx.to_async();
-            Box::new(move || {
-                handle
-                    .update(&mut cx, |_, window, _cx| {
-                        for (area, hitbox) in &window.rendered_frame.window_control_hitboxes {
-                            if window.mouse_hit_test.ids.contains(&hitbox.id) {
-                                return Some(*area);
-                            }
-                        }
-                        None
-                    })
-                    .with_context(|| {
-                        format!(
-                            "hit-testing window controls for window {:?}",
-                            handle.window_id()
-                        )
-                    })
-                    .log_err()
-                    .unwrap_or(None)
-            })
+            let window_control_area = Rc::clone(&window_control_area);
+            Box::new(move || window_control_area.get())
         });
         platform_window.on_hit_test_native_view({
             let mut cx = cx.to_async();
@@ -2748,13 +3019,21 @@ impl Window {
             rendered_entity_stack: Vec::new(),
             element_offset_stack: Vec::new(),
             content_mask_stack: Vec::new(),
+            rounded_clip_stack: Vec::new(),
+            // BUBBLE: calques d'opacité.
+            opacity_layer_depth: 0,
             element_opacity: 1.0,
             requested_autoscroll: None,
             last_text_input_configuration: None,
             focused_text_input: None,
             rendered_frame: Frame::new(DispatchTree::new(cx.keymap.clone(), cx.actions.clone())),
+            // BUBBLE: rappel et identifiant de diagnostic à l'ouverture.
+            after_present: Vec::new(),
+            diagnostic_id: 0,
+            opening_draws: opening_draws::OpeningDrawWatches::default(),
             next_frame: Frame::new(DispatchTree::new(cx.keymap.clone(), cx.actions.clone())),
             next_frame_callbacks,
+            next_frame_views,
             next_hitbox_id: HitboxId(0),
             native_views: Vec::new(),
             next_native_view_id: 0,
@@ -2767,6 +3046,9 @@ impl Window {
             default_prevented: true,
             mouse_position,
             mouse_hit_test: HitTest::default(),
+            window_control_area,
+            pointer_gesture_cursor: None,
+            pointer_hover_cursor: None,
             modifiers,
             capslock,
             scale_factor,
@@ -2776,10 +3058,17 @@ impl Window {
             button_layout_observers: SingleSubscriberSet::new(),
             active,
             visibility,
+            // BUBBLE: la fenêtre possède la politique de cadence et son état de banc.
+            frame_rate_limits,
+            #[cfg(any(test, feature = "profiler"))]
+            frame_pacing_active_override: None,
             visibility_observers: SingleSubscriberSet::new(),
             hovered,
             needs_present,
             scene_animation_interval,
+            relaxed_present,
+            // BUBBLE: numéro d'image ([`Window::frame_serial`]).
+            frame_serial,
             input_rate_tracker,
             #[cfg(feature = "profiler")]
             window_profiler: profiler::WindowProfiler::new(handle.window_id())?,
@@ -2934,7 +3223,11 @@ impl Window {
                 "cached": self.modifiers,
                 "platform": platform_window.modifiers(),
             },
-            "cursor_style": self.rendered_frame.cursor_style(self),
+            "cursor_style": match self.rendered_frame.cursor_style(self) {
+                Some(HoverCursor::Style(style)) => serde_json::json!(style),
+                Some(HoverCursor::Image(_)) => serde_json::json!("image"),
+                None => serde_json::Value::Null,
+            },
             "frame": {
                 "dirty": self.invalidator.is_dirty(),
                 "needs_present": self.needs_present.get(),
@@ -3033,6 +3326,12 @@ impl Window {
             self.refreshing = true;
             self.invalidator.set_dirty(true);
         }
+    }
+
+    /// BUBBLE: Force une vue enfant à repeindre dans le dessin en cours.
+    /// À appeler depuis son parent, avant la préparation de l'enfant.
+    pub fn repaint_child_in_current_frame(&mut self, child: EntityId) {
+        self.dirty_views.insert(child);
     }
 
     /// Close this window.
@@ -3374,6 +3673,65 @@ impl Window {
         self.invalidator.wake_platform();
     }
 
+    /// BUBBLE: change les plafonds à la prochaine demande de frame. `None` rétablit
+    /// le réglage d'inactivité de [`WindowOptions`]. La mutation ne demande aucune image.
+    pub fn set_frame_rate_limits(&mut self, limits: Option<FrameRateLimits>) {
+        self.frame_rate_limits = limits;
+    }
+
+    /// BUBBLE: simule le focus pour la cadence des bancs, sans toucher au focus système
+    /// ni demander d'image. `None` rend la main à l'état d'activation de la fenêtre.
+    #[cfg(any(test, feature = "profiler"))]
+    pub fn set_frame_pacing_active_override(&mut self, active: Option<bool>) {
+        self.frame_pacing_active_override = active;
+    }
+
+    // BUBBLE: les bancs ne modifient que l'entrée du pacer, pas celle des vues ni de l'OS.
+    fn frame_pacing_active(&self) -> bool {
+        #[cfg(any(test, feature = "profiler"))]
+        if let Some(active) = self.frame_pacing_active_override {
+            return active;
+        }
+        self.is_window_active()
+    }
+
+    /// BUBBLE: présente de nouveau la dernière scène dessinée, sans redessiner la fenêtre, pour une
+    /// image où seul le contenu d'une texture externe ([`Self::paint_external_texture`]) a changé :
+    /// la scène la retrouve par son id au rendu. La texture doit rester enregistrée, à la même
+    /// taille ; sinon, notifier la vue. Depuis un rappel [`Self::on_next_frame`], vaut pour l'image
+    /// en cours ; hors image, pour la première qui passe la retenue. Une invalidation de la même
+    /// image (vue notifiée, [`Self::refresh`], rendu forcé par la plateforme) l'emporte : l'image
+    /// est dessinée en entier, puis présentée. Pendant un dessin, sans effet : le dessin pose déjà
+    /// la présentation de sa scène, à la fin de l'image, ou à l'image suivante pour un dessin hors
+    /// image. Ne lève jamais la retenue (fenêtre inactive, économie d'énergie, état thermique).
+    pub fn request_present(&self) {
+        self.needs_present.set(true);
+        self.platform_window.schedule_frame();
+        // Comme `on_next_frame` : la fenêtre n'est pas salie, la source d'images se réveille.
+        self.invalidator.wake_platform();
+    }
+
+    /// BUBBLE: comme [`Self::request_present`], pour une image d'animation qui peut attendre :
+    /// elle part avec la prochaine image qui présente de toute façon (dessin, autre présentation),
+    /// ou seule passé [`RELAXED_PRESENT_WAIT`]. Une animation de l'interface ne présente plus à son
+    /// propre rythme, décalé de celui de la carte : sur un écran à 240 Hz, une seule présentation
+    /// au lieu de deux.
+    pub fn request_present_relaxed(&self) {
+        self.relaxed_present.request();
+    }
+
+    /// BUBBLE: le numéro du passage de l'image en cours : le même pour ses rappels
+    /// [`Self::on_next_frame`] et pour son dessin, un autre pour tout dessin d'après (image
+    /// suivante, ou dessin hors image : touche sur une fenêtre sale, ouverture de la fenêtre). Il
+    /// avance à la sortie de chaque passage non retenu, rappels ou pas (sous Windows, à chaque
+    /// image livrée). Un dessin hors image lit déjà le numéro du passage qui suit : seul un numéro
+    /// relevé dans un rappel dit qu'un dessin de même numéro vient après ce rappel. Sert à une vue
+    /// qui a rendu sa texture dans un rappel et ne la refait pas au dessin de la même image. En
+    /// mode test, le vidage des effets dessine aussi, parfois deux fois dans un passage.
+    pub fn frame_serial(&self) -> u64 {
+        self.frame_serial.get()
+    }
+
     /// Schedule a frame to be drawn on the next animation frame.
     ///
     /// This is useful for elements that need to animate continuously, such as a video player or an animated GIF.
@@ -3394,6 +3752,20 @@ impl Window {
     pub(crate) fn advance_scene_animations(&mut self, cx: &App) {
         let elapsed = cx.background_executor().now() - cx.synced_animation_epoch;
         self.rendered_frame.scene.advance_animations(elapsed);
+    }
+
+    /// BUBBLE: inscrit la vue en cours pour le prochain dessin cadencé de la fenêtre.
+    pub fn request_view_animation_frame(&self) {
+        let entity = self.current_view();
+        let mut views = self.next_frame_views.borrow_mut();
+        let was_empty = views.is_empty();
+        views.insert(entity);
+        drop(views);
+        if was_empty {
+            // Un dessin déclenché hors cadence peut aussi lancer une animation.
+            self.platform_window.schedule_frame();
+            self.invalidator.wake_platform();
+        }
     }
 
     /// Runs all callbacks scheduled via [`Self::on_next_frame`], returning how many ran.
@@ -3550,10 +3922,16 @@ impl Window {
     /// Renders the current frame's scene to a texture and returns the pixel data as an RGBA image.
     /// This does not present the frame to screen - useful for visual testing where we want
     /// to capture what would be rendered without displaying it or requiring the window to be visible.
-    #[cfg(any(test, feature = "test-support"))]
+    /// BUBBLE: hors des tests aussi, pour la capture de l'UI par le jeu (banc de parité) ; lu
+    /// juste après une frame (`on_next_frame`), c'est l'image présentée.
     pub fn render_to_image(&self) -> anyhow::Result<image::RgbaImage> {
         self.platform_window
             .render_to_image(&self.rendered_frame.scene)
+    }
+
+    /// BUBBLE: quads du dernier rendu, sans copie, pour isoler une primitive dans une capture.
+    pub fn rendered_quads(&self) -> &[Quad] {
+        &self.rendered_frame.scene.quads
     }
 
     /// Borrows the most recently rendered frame's scene, so benchmarks can validate their
@@ -3956,7 +4334,8 @@ impl Window {
         self.invalidator.debug_assert_paint();
         let underline = self.underline(origin, width, style);
         if exclusions.is_empty() {
-            self.next_frame.scene.insert_primitive(underline);
+            // BUBBLE: inscrite avec son clip arrondi hérité.
+            self.insert_clipped_primitive(underline);
             return;
         }
 
@@ -3974,13 +4353,15 @@ impl Window {
             })
             .collect::<SmallVec<[_; 4]>>();
         if exclusions.is_empty() {
-            self.next_frame.scene.insert_primitive(underline);
+            // BUBBLE: inscrite avec son clip arrondi hérité.
+            self.insert_clipped_primitive(underline);
             return;
         }
         exclusions.sort_unstable_by_key(|span| span.start);
 
         let mut paint_span = |start, end| {
-            self.next_frame.scene.insert_primitive(Underline {
+            // BUBBLE: inscrite avec son clip arrondi hérité.
+            self.insert_clipped_primitive(Underline {
                 content_mask: ContentMask {
                     bounds: Bounds::from_corners(
                         point(start, bounds.top()),
@@ -4005,7 +4386,9 @@ impl Window {
     fn underline(&self, origin: Point<Pixels>, width: Pixels, style: &UnderlineStyle) -> Underline {
         Underline {
             order: 0,
-            pad: 0,
+            // BUBBLE: posé à l'inscription (`insert_clipped_primitive`), comme pour toutes les
+            // primitives construites dans ce fichier.
+            rounded_clip: 0,
             bounds: self.underline_bounds(origin, width, style),
             content_mask: self.snapped_content_mask(),
             color: style
@@ -4041,9 +4424,13 @@ impl Window {
         edges.map(|e| self.snap_stroke(*e))
     }
 
-    /// Floors the near edge and ceils the far edge, producing a strict superset of the raw region.
+    /// Floors the near edge and ceils the far edge of a nonempty region.
     #[inline]
     fn cover_bounds(&self, bounds: Bounds<Pixels>) -> Bounds<ScaledPixels> {
+        // BUBBLE: ne pas rouvrir une intersection vide en bande d'un pixel à une position fractionnaire.
+        if bounds.is_empty() {
+            return Bounds::default();
+        }
         let scale_factor = self.scale_factor();
         let left = floor_to_device_pixel(bounds.left().0, scale_factor);
         let top = floor_to_device_pixel(bounds.top().0, scale_factor);
@@ -4184,6 +4571,7 @@ impl Window {
     /// the contents of the new [`Scene`], use [`Self::present`].
     #[profiling::function]
     pub fn draw(&mut self, cx: &mut App) -> ArenaClearNeeded {
+        self.opening_draws.record();
         // Drain every draw in profiler builds so a previous frame's
         // first-invalidation timestamp can't be attributed to this one.
         #[cfg(feature = "profiler")]
@@ -4298,6 +4686,8 @@ impl Window {
             self.sprite_atlas.as_ref(),
             &self.rendered_frame.painted_images,
         );
+        // BUBBLE: les zones de contrôle viennent de changer de frame.
+        self.refresh_window_control_area();
         let current_focus_path = self.rendered_frame.focus_path();
         let current_window_active = self.rendered_frame.window_active;
         let mut focus_before_listeners = self.focus;
@@ -4385,12 +4775,14 @@ impl Window {
     }
 
     #[profiling::function]
-    fn present(&mut self) {
+    // BUBBLE: les rappels consultent leur vue après la soumission.
+    fn present(&mut self, cx: &mut App) {
         #[cfg(feature = "profiler")]
         let _foreground_turn = profiler::journal::foreground_turn();
         #[cfg(feature = "profiler")]
         let present_start = Instant::now();
-        self.platform_window.draw(&self.rendered_frame.scene);
+        // BUBBLE: distingue une présentation réussie d'une surface indisponible.
+        let submitted = self.platform_window.draw(&self.rendered_frame.scene);
         #[cfg(feature = "profiler")]
         self.window_profiler.record_present(
             present_start,
@@ -4401,14 +4793,34 @@ impl Window {
             self.scene_animation_interval.get().is_some(),
         );
         self.needs_present.set(false);
+        // BUBBLE: toute présentation emporte celles qui pouvaient attendre.
+        self.relaxed_present.clear();
+        // BUBBLE: retire aussi les vues fermées quand la soumission a échoué.
+        self.after_present
+            .retain_mut(|callback| callback(cx, submitted) && !submitted);
         profiling::finish_frame!();
+    }
+
+    /// BUBBLE: Observe la soumission du dessin en cours sans demander d'image.
+    /// À enregistrer pendant le rendu. En cas d'échec, le rappel renvoie `true` uniquement
+    /// si la vue attend toujours sa présentation. Toute réussite retire le rappel.
+    pub fn observe_presentation(&mut self, callback: impl FnMut(&mut App, bool) -> bool + 'static) {
+        // Le rappel possède sa poignée faible et ne prend de place que pour une ouverture.
+        self.after_present.push(Box::new(callback));
+    }
+
+    /// BUBBLE: Associe les événements de diagnostic d'une même fenêtre.
+    pub fn next_diagnostic_id(&mut self) -> u64 {
+        self.diagnostic_id = self.diagnostic_id.wrapping_add(1);
+        self.diagnostic_id
     }
 
     /// Presents the most recently drawn frame if it hasn't been presented yet.
     #[cfg(all(test, feature = "profiler"))]
-    pub fn present_if_needed(&mut self) {
+    pub fn present_if_needed(&mut self, cx: &mut App) {
         if self.needs_present.get() {
-            self.present();
+            // BUBBLE: donne aux rappels de présentation accès à leur vue.
+            self.present(cx);
         }
     }
 
@@ -4422,6 +4834,12 @@ impl Window {
     #[cfg(feature = "profiler")]
     pub fn frame_duration_snapshot(&self) -> profiler::FrameDurationSnapshot {
         self.window_profiler.frame_duration_snapshot()
+    }
+
+    /// BUBBLE: total presentations, including an external texture updated without a GPUI draw.
+    #[cfg(feature = "profiler")]
+    pub fn present_count(&self) -> u64 {
+        self.window_profiler.present_count
     }
 
     /// Returns the current mode of the debug frame overlay.
@@ -4523,6 +4941,10 @@ impl Window {
             tooltip_element = self.prepaint_tooltip(cx);
         }
 
+        // BUBBLE: pas de `refresh_window_control_area` ici : `mouse_hit_test` porte déjà les
+        // hitbox de `next_frame` alors que `rendered_frame` garde celles de l'image précédente,
+        // l'intersection serait vide et la zone tomberait à `None` pendant toute la peinture.
+        // La zone rendue reste valide jusqu'à l'échange de `end_frame`, qui la recalcule.
         self.mouse_hit_test = self.next_frame.hit_test(self.mouse_position);
 
         // Now actually paint the elements.
@@ -4937,8 +5359,24 @@ impl Window {
         self.invalidator.debug_assert_paint();
         self.next_frame.cursor_styles.push(CursorStyleRequest {
             hitbox_id: Some(hitbox.id),
-            style,
+            cursor: HoverCursor::Style(style),
         });
+    }
+
+    /// BUBBLE: use this image when the pointer hovers the hitbox. Call during paint.
+    pub fn set_cursor_image(&mut self, image: &'static CursorImage, hitbox: &Hitbox) {
+        self.invalidator.debug_assert_paint();
+        self.next_frame.cursor_styles.push(CursorStyleRequest {
+            hitbox_id: Some(hitbox.id),
+            cursor: HoverCursor::Image(image),
+        });
+    }
+
+    /// Cursor requested by the last paint at the current pointer position, before drag overrides.
+    pub fn hovered_cursor(&self) -> HoverCursor {
+        self.rendered_frame
+            .cursor_style(self)
+            .unwrap_or(HoverCursor::Style(CursorStyle::Arrow))
     }
 
     /// Updates the cursor style for the entire window at the platform level. A cursor
@@ -4949,7 +5387,7 @@ impl Window {
         self.invalidator.debug_assert_paint();
         self.next_frame.cursor_styles.push(CursorStyleRequest {
             hitbox_id: None,
-            style,
+            cursor: HoverCursor::Style(style),
         })
     }
 
@@ -4986,6 +5424,185 @@ impl Window {
         }
     }
 
+    /// BUBBLE: comme [`Self::with_content_mask`], pour un conteneur à coins arrondis : ses
+    /// descendants sont coupés au rectangle `mask`, et dans ses coins à l'arc de `corner_radii`
+    /// (`overflow: hidden` avec `border-radius` en CSS), bord anticrénelé, y compris à travers
+    /// d'autres conteneurs. `mask` est la boîte dont les coins sont arrondis, sans intersection
+    /// préalable : en CSS la boîte de remplissage, avec les rayons diminués de la bordure. Sans
+    /// masque ou sans rayon, c'est `with_content_mask`.
+    ///
+    /// À appeler au prépaint comme à la peinture, comme `with_content_mask` : la clé de cache
+    /// d'une vue (`AnyView::cached`) lit les arrondis en cours au prépaint.
+    ///
+    /// Limites : seuls les `MAX_ROUNDED_CLIP_DEPTH` conteneurs arrondis les plus proches dont un
+    /// coin peut la couper arrondissent une primitive (les autres la coupent au rectangle) ;
+    /// les chemins (`paint_path`) et le test de la souris restent au rectangle ; un élément
+    /// différé (`defer_draw`) est peint à la racine et n'hérite pas de l'arrondi.
+    pub fn with_rounded_content_mask<R>(
+        &mut self,
+        mask: Option<ContentMask<Pixels>>,
+        corner_radii: Corners<Pixels>,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let shape = mask
+            .as_ref()
+            .and_then(|mask| self.rounded_clip_shape(mask.bounds, corner_radii));
+        let Some(shape) = shape else {
+            return self.with_content_mask(mask, f);
+        };
+        self.rounded_clip_stack
+            .push(RoundedClipFrame { shape, index: 0 });
+        let result = self.with_content_mask(mask, f);
+        self.rounded_clip_stack.pop();
+        result
+    }
+
+    /// BUBBLE: la forme en pixels de l'appareil, calée comme le fond de l'élément
+    /// (`snap_bounds`, celui de `paint_quad`) pour que son arc suive celui de la bordure.
+    /// Rayons bornés à la demi-taille : le shader mesure chaque coin dans son carré, deux
+    /// carrés ne doivent pas se chevaucher. `None` : aucun coin arrondi.
+    fn rounded_clip_shape(
+        &self,
+        bounds: Bounds<Pixels>,
+        corner_radii: Corners<Pixels>,
+    ) -> Option<RoundedClipShape> {
+        let bounds = self.snap_bounds(bounds);
+        let scale_factor = self.scale_factor();
+        let limit = bounds.size.width.0.min(bounds.size.height.0) / 2.;
+        // `max` puis `min` : un rayon négatif ou non numérique vaut zéro.
+        let scaled = |radius: Pixels| ScaledPixels((radius.0 * scale_factor).max(0.).min(limit));
+        let corner_radii = Corners {
+            top_left: scaled(corner_radii.top_left),
+            top_right: scaled(corner_radii.top_right),
+            bottom_right: scaled(corner_radii.bottom_right),
+            bottom_left: scaled(corner_radii.bottom_left),
+        };
+        (corner_radii != Corners::default()).then_some(RoundedClipShape {
+            bounds,
+            corner_radii,
+        })
+    }
+
+    /// BUBBLE: formes des conteneurs arrondis en cours dont un coin peut couper ce qui se
+    /// peint dans le masque courant, du plus lointain au plus proche : la part de l'état de la
+    /// fenêtre que la clé de cache d'une vue doit comparer. Tout ce qu'une vue peint est coupé
+    /// à ce masque : un conteneur dont aucun quadrant de coin ne l'atteint ne retire aucun
+    /// pixel à la vue, où qu'il soit dans la pile et quel que soit son arc. Sans allocation
+    /// jusqu'à quatre formes.
+    pub(crate) fn cutting_rounded_clips(&self) -> SmallVec<[RoundedClipShape; 4]> {
+        if self.rounded_clip_stack.is_empty() {
+            return SmallVec::new();
+        }
+        let mask = self.snapped_content_mask().bounds;
+        self.rounded_clip_stack
+            .iter()
+            .filter(|frame| frame.shape.cuts_into(&mask))
+            .map(|frame| frame.shape)
+            .collect()
+    }
+
+    /// BUBBLE: nombre de clips arrondis hérités d'une frame, pour les profils et les
+    /// diagnostics : pendant le dessin, ceux inscrits jusqu'ici dans la scène en construction ;
+    /// hors du dessin, ceux de la dernière frame dessinée. Un conteneur arrondi n'est inscrit
+    /// que si une primitive touche l'un de ses coins.
+    pub fn rounded_clip_count(&self) -> usize {
+        let frame = if self.invalidator.not_drawing() {
+            &self.rendered_frame
+        } else {
+            &self.next_frame
+        };
+        frame.scene.rounded_clips.len().saturating_sub(1)
+    }
+
+    /// BUBBLE: inscrit une primitive dans la scène avec le clip arrondi hérité qui la découpe.
+    /// Hors de tout conteneur arrondi, c'est `Scene::insert_primitive` et un test de pile vide.
+    #[inline]
+    fn insert_clipped_primitive(&mut self, primitive: impl Into<Primitive>) {
+        if self.rounded_clip_stack.is_empty() {
+            self.next_frame.scene.insert_primitive(primitive);
+            return;
+        }
+        let mut primitive = primitive.into();
+        let clip = self.rounded_clip_for(&primitive);
+        primitive.set_rounded_clip(clip);
+        self.next_frame.scene.insert_primitive(primitive);
+    }
+
+    /// BUBBLE: indice du clip arrondi qu'une primitive doit porter : celui du conteneur le plus
+    /// proche dont un carré de coin recouvre sa boîte (ses ancêtres suivent par la table), 0
+    /// si aucun. Le texte et les images du milieu d'une fenêtre arrondie ne paient donc rien
+    /// par fragment, et un conteneur dont aucun enfant ne touche les coins n'occupe pas la table.
+    fn rounded_clip_for(&mut self, primitive: &Primitive) -> u32 {
+        let extent = primitive.clipped_extent();
+        if extent.is_some_and(|extent| extent.is_empty()) {
+            return 0;
+        }
+        let Some(frame) = self
+            .rounded_clip_stack
+            .iter()
+            .rposition(|frame| extent.is_none_or(|extent| frame.shape.cuts_into(&extent)))
+        else {
+            return 0;
+        };
+        self.rounded_clip_index(frame, 1)
+    }
+
+    /// BUBBLE: indice dans la table du conteneur `frame` de la pile, inscrit au besoin. Son
+    /// parent dans la table est le conteneur arrondi le plus proche dont un coin peut couper
+    /// ce qu'il laisse voir : ses descendants sont coupés à son rectangle, donc un ancêtre dont
+    /// aucun carré de coin ne recouvre sa boîte ne leur retire aucun pixel et reste hors de la
+    /// chaîne. La boîte est prise un pixel plus large, comme le rectangle du masque
+    /// (`cover_bounds`). `depth` : rang de ce conteneur dans la chaîne de la primitive.
+    fn rounded_clip_index(&mut self, frame: usize, depth: usize) -> u32 {
+        let index = self.rounded_clip_stack[frame].index;
+        if index != 0 {
+            return index;
+        }
+        if depth > MAX_ROUNDED_CLIP_DEPTH {
+            // Une fois par processus : le rendu reste juste au rectangle, seuls les coins des
+            // conteneurs au-delà du quatrième de la chaîne ne sont plus arrondis.
+            static WARNED: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                log::warn!(
+                    "more than {MAX_ROUNDED_CLIP_DEPTH} nested rounded clips cut the same content: the farthest ones clip to their rectangle only"
+                );
+            }
+        }
+        let shape = self.rounded_clip_stack[frame].shape;
+        let reach = Bounds {
+            origin: point(
+                ScaledPixels(shape.bounds.origin.x.0 - 1.),
+                ScaledPixels(shape.bounds.origin.y.0 - 1.),
+            ),
+            size: size(
+                ScaledPixels(shape.bounds.size.width.0 + 2.),
+                ScaledPixels(shape.bounds.size.height.0 + 2.),
+            ),
+        };
+        let ancestor = self.rounded_clip_stack[..frame]
+            .iter()
+            .rposition(|ancestor| ancestor.shape.cuts_into(&reach));
+        if let Some(ancestor) = ancestor
+            && self.rounded_clip_stack[ancestor]
+                .shape
+                .makes_redundant(&shape)
+        {
+            // Même boîte, arc bien en deçà de celui de l'ancêtre (un habillage dans une
+            // fenêtre arrondie) : il ne retire rien de plus, il porte l'indice de l'ancêtre.
+            let index = self.rounded_clip_index(ancestor, depth);
+            self.rounded_clip_stack[frame].index = index;
+            return index;
+        }
+        let parent = match ancestor {
+            Some(ancestor) => self.rounded_clip_index(ancestor, depth + 1),
+            None => 0,
+        };
+        let index = self.next_frame.scene.push_rounded_clip(shape, parent);
+        self.rounded_clip_stack[frame].index = index;
+        index
+    }
+
     /// Updates the global element offset relative to the current offset. This is used to implement
     /// scrolling. This method should only be called during the prepaint phase of element drawing.
     pub fn with_element_offset<R>(
@@ -5018,7 +5635,9 @@ impl Window {
         result
     }
 
-    pub(crate) fn with_element_opacity<R>(
+    /// BUBBLE: public pour les éléments de `bubble-ui`, qui peignent leurs nœuds sans `Div`
+    /// (opacité CSS d'un nœud et de ses descendants).
+    pub fn with_element_opacity<R>(
         &mut self,
         opacity: Option<f32>,
         f: impl FnOnce(&mut Self) -> R,
@@ -5033,6 +5652,74 @@ impl Window {
         self.element_opacity = previous_opacity * opacity;
         let result = f(self);
         self.element_opacity = previous_opacity;
+        result
+    }
+
+    /// BUBBLE: vrai pendant la peinture d'une sous-scène dans [`Self::with_opacity_layer`].
+    pub(crate) fn in_opacity_layer(&self) -> bool {
+        self.opacity_layer_depth > 0
+    }
+
+    /// BUBBLE: compose tout ce que `f` peint à opacité 1 dans une texture hors écran puis le
+    /// pose à `opacity` (multipliée par l'opacité courante d'un ancêtre), comme `opacity` en
+    /// CSS : les primitives superposées ne laissent pas voir celles du dessous. Sans surcoût à
+    /// opacité 1 ou au-dessus.
+    pub fn with_opacity_layer<R>(&mut self, opacity: f32, f: impl FnOnce(&mut Self) -> R) -> R {
+        self.with_scaled_layer(opacity, 1., Point::default(), f)
+    }
+
+    /// BUBBLE: comme [`Self::with_opacity_layer`], le calque composé étant recollé à l'échelle
+    /// `scale` autour de `pivot` (pixels logiques de la fenêtre), comme `scale` et
+    /// `transform-origin` en CSS ; ce qui est peint dans `f` garde sa taille de mise en page et
+    /// reçoit la souris là où il est placé. Sans surcoût à opacité 1 et échelle 1.
+    pub fn with_scaled_layer<R>(
+        &mut self,
+        opacity: f32,
+        scale: f32,
+        pivot: Point<Pixels>,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        self.invalidator.debug_assert_paint();
+        let opacity = opacity.clamp(0., 1.);
+        let scale = if scale.is_finite() { scale.max(0.) } else { 1. };
+        if opacity >= 1. && scale == 1. {
+            return f(self);
+        }
+        // Les indices de `rounded_clip_stack` désignent la table de la scène parente : mis à
+        // zéro le temps de peindre la sous-scène afin qu'elle inscrive ses propres clips
+        // ancêtres, puis restaurés aussitôt. Sans allocation jusqu'à quatre ancêtres.
+        let saved_clips: SmallVec<[u32; 4]> = self
+            .rounded_clip_stack
+            .iter_mut()
+            .map(|frame| std::mem::replace(&mut frame.index, 0))
+            .collect();
+        let previous_opacity = std::mem::replace(&mut self.element_opacity, 1.);
+        let effective_opacity = (opacity * previous_opacity).clamp(0., 1.);
+        let child = self.next_frame.scene.take_opacity_scene();
+        let parent = std::mem::replace(&mut self.next_frame.scene, child);
+        self.opacity_layer_depth += 1;
+
+        let result = f(self);
+
+        self.opacity_layer_depth -= 1;
+        let child = std::mem::replace(&mut self.next_frame.scene, parent);
+        self.element_opacity = previous_opacity;
+        for (frame, index) in self.rounded_clip_stack.iter_mut().zip(saved_clips) {
+            frame.index = index;
+        }
+        if effective_opacity > 0. && scale > 0. {
+            let content_mask = self.snapped_content_mask();
+            let scale_factor = self.scale_factor();
+            let scale = crate::LayerScale {
+                factor: scale,
+                pivot: pivot.scale(scale_factor),
+            };
+            self.next_frame
+                .scene
+                .push_scaled_layer(child, effective_opacity, content_mask, scale);
+        } else {
+            self.next_frame.scene.return_opacity_scene(child);
+        }
         result
     }
 
@@ -5378,7 +6065,8 @@ impl Window {
                 continue;
             }
             let blur_radius = shadow.blur_radius.scale(scale_factor);
-            self.next_frame.scene.insert_primitive(Shadow {
+            // BUBBLE: inscrite avec son clip arrondi hérité.
+            self.insert_clipped_primitive(Shadow {
                 order: 0,
                 blur_radius,
                 // Leave room for the tail of the blur.
@@ -5389,7 +6077,7 @@ impl Window {
                 shape_bounds,
                 shape_corner_radii: corner_radii.scale(scale_factor),
                 inset: false.into(),
-                pad: 0,
+                rounded_clip: 0,
             });
         }
     }
@@ -5424,7 +6112,8 @@ impl Window {
                 bottom_right: (corner_radii.bottom_right - shadow.spread_radius).max(zero),
                 bottom_left: (corner_radii.bottom_left - shadow.spread_radius).max(zero),
             };
-            self.next_frame.scene.insert_primitive(Shadow {
+            // BUBBLE: inscrite avec son clip arrondi hérité.
+            self.insert_clipped_primitive(Shadow {
                 order: 0,
                 blur_radius: shadow.blur_radius.scale(scale_factor),
                 bounds: element_bounds,
@@ -5434,7 +6123,7 @@ impl Window {
                 shape_bounds: self.cover_bounds(hole),
                 shape_corner_radii: hole_corner_radii.scale(scale_factor),
                 inset: true.into(),
-                pad: 0,
+                rounded_clip: 0,
             });
         }
     }
@@ -5509,7 +6198,10 @@ impl Window {
         self.insert_quad(quad);
     }
 
-    fn insert_quad(&mut self, quad: Quad) {
+    fn insert_quad(&mut self, mut quad: Quad) {
+        // BUBBLE: the background's padding word carries the quad's rounded clip. Reset wherever
+        // the background comes from, then set at insertion (`insert_clipped_primitive`).
+        quad.set_rounded_clip(0);
         let has_background = !quad.background.is_transparent();
         let has_border =
             quad.border_widths != Edges::default() && !quad.border_color.is_transparent();
@@ -5520,7 +6212,7 @@ impl Window {
         let is_rectangle =
             quad.border_widths == Edges::default() && quad.corner_radii == Corners::default();
         if has_background && is_rectangle {
-            self.next_frame.scene.insert_primitive(quad);
+            self.insert_clipped_primitive(quad);
             return;
         }
 
@@ -5551,12 +6243,12 @@ impl Window {
         };
 
         if inner_bounds.is_empty() {
-            self.next_frame.scene.insert_primitive(strip_quad);
+            self.insert_clipped_primitive(strip_quad);
             return;
         }
 
         if has_background {
-            self.next_frame.scene.insert_primitive(Quad {
+            self.insert_clipped_primitive(Quad {
                 content_mask: ContentMask {
                     bounds: quad.content_mask.bounds.intersect(&inner_bounds),
                 },
@@ -5590,7 +6282,7 @@ impl Window {
         ];
 
         for strip in strips {
-            self.next_frame.scene.insert_primitive(Quad {
+            self.insert_clipped_primitive(Quad {
                 content_mask: ContentMask {
                     bounds: quad.content_mask.bounds.intersect(&strip),
                 },
@@ -5628,7 +6320,8 @@ impl Window {
     ) {
         self.invalidator.debug_assert_paint();
         let underline = self.underline(origin, width, style);
-        self.next_frame.scene.insert_primitive(underline);
+        // BUBBLE: inscrite avec son clip arrondi hérité.
+        self.insert_clipped_primitive(underline);
     }
 
     /// Paint a strikethrough into the scene for the next frame at the current z-index.
@@ -5650,9 +6343,10 @@ impl Window {
         };
         let opacity = self.element_opacity();
 
-        self.next_frame.scene.insert_primitive(Underline {
+        // BUBBLE: inscrite avec son clip arrondi hérité.
+        self.insert_clipped_primitive(Underline {
             order: 0,
-            pad: 0,
+            rounded_clip: 0,
             bounds,
             content_mask: self.snapped_content_mask(),
             thickness: self.snap_stroke(style.thickness),
@@ -5718,7 +6412,8 @@ impl Window {
             let content_mask = self.snapped_content_mask();
 
             if subpixel_rendering {
-                self.next_frame.scene.insert_primitive(SubpixelSprite {
+                // BUBBLE: inscrite avec son clip arrondi hérité.
+                self.insert_clipped_primitive(SubpixelSprite {
                     order: 0,
                     pad: 0,
                     bounds,
@@ -5728,7 +6423,8 @@ impl Window {
                     transformation: TransformationMatrix::unit(),
                 });
             } else {
-                self.next_frame.scene.insert_primitive(MonochromeSprite {
+                // BUBBLE: inscrite avec son clip arrondi hérité.
+                self.insert_clipped_primitive(MonochromeSprite {
                     order: 0,
                     animation: SpriteAnimationId::NONE,
                     bounds,
@@ -5742,10 +6438,90 @@ impl Window {
         Ok(())
     }
 
+    /// BUBBLE: comme `paint_glyph`, pour un glyphe rastérisé à `raster_size` et affiché à
+    /// `font_size` : le GPU étire sa tuile de l'atlas. Pendant un redimensionnement de la
+    /// fenêtre, l'échelle de l'interface change à chaque frame ; rastériser et envoyer à
+    /// l'atlas chaque glyphe à chaque taille coûtait 2 à 3 ms par frame aux scènes de
+    /// `bubble-ui` (banc `--ui-scene … --resize`). L'appelant garde `raster_size` le temps du
+    /// geste : une seule tuile par glyphe, variante de sous-pixel nulle, et la position reste
+    /// au sous-pixel (le filtrage linéaire la rend, sans saut d'un pixel d'une frame à
+    /// l'autre). Hors d'un geste, `paint_glyph` reste le seul chemin : il n'est pas modifié.
+    /// Toujours en niveaux de gris, même là où `paint_glyph` rend en sous-pixel : une
+    /// couverture par canal étirée donnerait des franges de couleur, et `fs_subpixel_sprite`
+    /// ne borne pas son échantillon à la tuile. Une taille nulle ou non finie ne dessine rien.
+    ///
+    /// This method should only be called as part of the paint phase of element drawing.
+    pub fn paint_glyph_scaled(
+        &mut self,
+        origin: Point<Pixels>,
+        font_id: FontId,
+        glyph_id: GlyphId,
+        raster_size: Pixels,
+        font_size: Pixels,
+        color: Hsla,
+    ) -> Result<()> {
+        self.invalidator.debug_assert_paint();
+
+        let ratio = font_size / raster_size;
+        if !ratio.is_finite() || ratio <= 0. {
+            return Ok(());
+        }
+        let element_opacity = self.element_opacity();
+        let scale_factor = self.scale_factor();
+        let glyph_origin = origin.scale(scale_factor);
+        let dilation = self.text_system().glyph_dilation_for_color(color);
+        let params = RenderGlyphParams {
+            font_id,
+            glyph_id,
+            font_size: raster_size,
+            subpixel_variant: Default::default(),
+            scale_factor,
+            is_emoji: false,
+            subpixel_rendering: false,
+            dilation,
+        };
+
+        let raster_bounds = self.text_system().raster_bounds(&params)?;
+        if !raster_bounds.is_zero() {
+            let tile = self
+                .sprite_atlas
+                .get_or_insert_with(params.clone().into(), &mut || {
+                    let (size, bytes) = self
+                        .text_system()
+                        .rasterize_glyph_with_bounds(&params, raster_bounds)?;
+                    Ok(Some((size, Cow::Owned(bytes))))
+                })?
+                // Comme `paint_glyph` : la clé de l'atlas possède ses paramètres (une copie de
+                // quelques nombres) et les octets du glyphe rastérisé sont donnés à l'atlas.
+                // INVARIANT: le rappel ci-dessus ne rend que `Some` ou une erreur, comme celui
+                // de `paint_glyph`.
+                .expect("Callback above only errors or returns Some");
+            let scaled = |length: DevicePixels| ScaledPixels(length.0 as f32 * ratio);
+            let bounds = Bounds {
+                origin: glyph_origin + raster_bounds.origin.map(scaled),
+                size: tile.bounds.size.map(scaled),
+            };
+            let content_mask = self.snapped_content_mask();
+            // BUBBLE: inscrite avec son clip arrondi hérité.
+            self.insert_clipped_primitive(MonochromeSprite {
+                order: 0,
+                animation: SpriteAnimationId::NONE,
+                bounds,
+                content_mask,
+                color: color.opacity(element_opacity),
+                tile,
+                transformation: TransformationMatrix::unit(),
+            });
+        }
+        Ok(())
+    }
+
     fn should_use_subpixel_rendering(&self, font_id: FontId, font_size: Pixels) -> bool {
         // Checked first because it's cheap, while some platforms lock the window to read its
         // background appearance, and this runs for every glyph.
-        if !self.platform_window.is_subpixel_rendering_supported() {
+        // BUBBLE: an opacity layer renders to a transparent texture, where subpixel blending
+        // (which doesn't write the alpha channel) would leave pixels without alpha.
+        if self.opacity_layer_depth > 0 || !self.platform_window.is_subpixel_rendering_supported() {
             return false;
         }
 
@@ -5805,9 +6581,10 @@ impl Window {
             let content_mask = self.snapped_content_mask();
             let opacity = self.element_opacity();
 
-            self.next_frame.scene.insert_primitive(PolychromeSprite {
+            // BUBBLE: inscrite avec son clip arrondi hérité.
+            self.insert_clipped_primitive(PolychromeSprite {
                 order: 0,
-                pad: 0,
+                rounded_clip: 0,
                 grayscale: false.into(),
                 bounds,
                 corner_radii: Default::default(),
@@ -5886,7 +6663,7 @@ impl Window {
             .map_origin(|value| ScaledPixels(round_half_toward_zero(value.0)))
             .map_size(|size| size.ceil());
 
-        let sprite = MonochromeSprite {
+        let mut sprite = MonochromeSprite {
             order: 0,
             animation: SpriteAnimationId::NONE,
             bounds: final_bounds,
@@ -5895,6 +6672,11 @@ impl Window {
             tile,
             transformation,
         };
+        // BUBBLE: inscrite avec son clip arrondi hérité.
+        if !self.rounded_clip_stack.is_empty() {
+            let clip = self.rounded_clip_for(&Primitive::MonochromeSprite(sprite));
+            sprite.set_rounded_clip(clip);
+        }
         match animation {
             Some(animation) => self
                 .next_frame
@@ -5923,14 +6705,165 @@ impl Window {
         frame_index: usize,
         grayscale: bool,
     ) -> Result<()> {
+        // BUBBLE: corps dans `paint_plain_image`, qui emprunte l'image, pour le partager avec
+        // `paint_image_with_effects`.
+        self.paint_plain_image(
+            bounds,
+            image_bounds,
+            corner_radii,
+            &data,
+            frame_index,
+            grayscale,
+        )
+    }
+
+    /// BUBBLE: le corps de `paint_image` de l'amont, sur une image empruntée ; tuile et partie
+    /// visible calculées par `image_tile`, partagé avec `paint_image_with_effects`.
+    fn paint_plain_image(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        image_bounds: Bounds<Pixels>,
+        corner_radii: Corners<Pixels>,
+        data: &Arc<RenderImage>,
+        frame_index: usize,
+        grayscale: bool,
+    ) -> Result<()> {
         self.invalidator.debug_assert_paint();
 
-        let visible_bounds = bounds.intersect(&image_bounds);
-        if visible_bounds.size.width <= Pixels::ZERO || visible_bounds.size.height <= Pixels::ZERO {
+        let Some((sub_tile, visible_bounds)) =
+            self.image_tile(bounds, image_bounds, data, frame_index)?
+        else {
+            return Ok(());
+        };
+        let visible_bounds_snapped = self.snap_bounds(visible_bounds);
+
+        let content_mask = self.snapped_content_mask();
+        let corner_radii = corner_radii
+            .clamp_radii_for_quad_size(visible_bounds.size)
+            .scale(self.scale_factor());
+        let opacity = self.element_opacity();
+
+        // BUBBLE: inscrite avec son clip arrondi hérité.
+        self.insert_clipped_primitive(PolychromeSprite {
+            order: 0,
+            rounded_clip: 0,
+            grayscale: grayscale.into(),
+            bounds: visible_bounds_snapped,
+            content_mask,
+            corner_radii,
+            tile: sub_tile,
+            opacity,
+        });
+        Ok(())
+    }
+
+    /// BUBBLE: comme `paint_image`, avec deux étapes de couleur et une transformation affine
+    /// (`ImageEffects`, design system du jeu). Sans effet, c'est `paint_image` : même
+    /// primitive, même coût. L'image est empruntée : rien à partager pour peindre. La
+    /// transformation se fait autour de `transform_origin`, pris sur `bounds` (la boîte de
+    /// l'élément, comme en CSS) arrondie au pixel. Une échelle nulle ne dessine rien, comme en
+    /// CSS.
+    ///
+    /// This method should only be called as part of the paint phase of element drawing.
+    pub fn paint_image_with_effects(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        image_bounds: Bounds<Pixels>,
+        corner_radii: Corners<Pixels>,
+        data: &Arc<RenderImage>,
+        frame_index: usize,
+        effects: ImageEffects,
+    ) -> Result<()> {
+        if effects.is_identity() {
+            return self.paint_plain_image(
+                bounds,
+                image_bounds,
+                corner_radii,
+                data,
+                frame_index,
+                false,
+            );
+        }
+        self.invalidator.debug_assert_paint();
+
+        let scale_factor = self.scale_factor();
+        let element = self.snap_bounds(bounds);
+        let pivot = point(
+            element.origin.x + element.size.width * effects.transform_origin.x,
+            element.origin.y + element.size.height * effects.transform_origin.y,
+        );
+        let transformation = effects.transformation.matrix_around(pivot, scale_factor);
+        let [[a, b], [c, d]] = transformation.rotation_scale;
+        let determinant = a * d - b * c;
+        let finite = transformation
+            .rotation_scale
+            .iter()
+            .flatten()
+            .chain(&transformation.translation)
+            .all(|value| value.is_finite());
+        // Écrasée sur une ligne ou un point, l'image ne se voit pas, et le shader divise par
+        // son échelle pour anticréneler les bords. Une valeur non finie ne se dessine pas non
+        // plus : ses bornes fausseraient l'ordre de dessin de toute la scène.
+        if !finite || determinant.is_nan() || determinant.abs() < 1e-6 {
             return Ok(());
         }
-        if image_bounds.size.width <= Pixels::ZERO || image_bounds.size.height <= Pixels::ZERO {
+
+        let Some((tile, visible_bounds)) =
+            self.image_tile(bounds, image_bounds, data, frame_index)?
+        else {
             return Ok(());
+        };
+        let content_mask = self.snapped_content_mask();
+        let corner_radii = corner_radii
+            .clamp_radii_for_quad_size(visible_bounds.size)
+            .scale(scale_factor);
+        // Bornée comme l'opacité CSS : l'alpha des matrices est libre.
+        let opacity = (self.element_opacity() * effects.color[0].alpha * effects.color[1].alpha)
+            .clamp(0., 1.);
+        let visible_bounds_snapped = self.snap_bounds(visible_bounds);
+        // Moins d'un demi-pixel arrondi à zéro : rien à dessiner, et le shader divise par la
+        // taille du quad pour placer la tuile, marge anticrénelée comprise.
+        if visible_bounds_snapped.size.width.0 <= 0. || visible_bounds_snapped.size.height.0 <= 0. {
+            return Ok(());
+        }
+        // BUBBLE: inscrite avec son clip arrondi hérité.
+        self.insert_clipped_primitive(PolychromeEffectSprite {
+            order: 0,
+            opacity,
+            // BUBBLE: la tuile aplatie ; `tile.padding`, toujours nul, laisse son mot au clip
+            // arrondi, posé par `insert_clipped_primitive`.
+            texture_id: tile.texture_id,
+            tile_id: tile.tile_id,
+            rounded_clip: 0,
+            tile_bounds: tile.bounds,
+            bounds: visible_bounds_snapped,
+            content_mask,
+            corner_radii,
+            color: [
+                effects.color[0].packed_rows(),
+                effects.color[1].packed_rows(),
+            ],
+            transformation,
+        });
+        Ok(())
+    }
+
+    /// BUBBLE: la tuile de l'image dans l'atlas, réduite à sa partie visible, et cette partie
+    /// (`bounds` coupé par `image_bounds`) ; `None` si rien n'est visible. Corps tiré de
+    /// `paint_image`, sans changement.
+    fn image_tile(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        image_bounds: Bounds<Pixels>,
+        data: &Arc<RenderImage>,
+        frame_index: usize,
+    ) -> Result<Option<(AtlasTile, Bounds<Pixels>)>> {
+        let visible_bounds = bounds.intersect(&image_bounds);
+        if visible_bounds.size.width <= Pixels::ZERO || visible_bounds.size.height <= Pixels::ZERO {
+            return Ok(None);
+        }
+        if image_bounds.size.width <= Pixels::ZERO || image_bounds.size.height <= Pixels::ZERO {
+            return Ok(None);
         }
 
         let params = RenderImageParams {
@@ -5948,11 +6881,14 @@ impl Window {
                 Ok(Some((
                     frame_size,
                     Cow::Borrowed(
+                        // INVARIANT: contrat de `paint_image` de l'amont, l'appelant passe un
+                        // indice de frame valide.
                         data.as_bytes(frame_index)
                             .expect("It's the caller's job to pass a valid frame index"),
                     ),
                 )))
             })?
+            // INVARIANT: le rappel ci-dessus ne rend que `Some` (amont, déplacé tel quel).
             .expect("Callback above only returns Some");
 
         let frame_bytes = if frame_size.width.0 > 512 || frame_size.height.0 > 512 {
@@ -5965,9 +6901,7 @@ impl Window {
 
         self.next_frame.painted_images.push(params);
         self.image_atlas_cache
-            .record_painted(&data, frame_index, tile.texture_id, frame_bytes);
-
-        let visible_bounds_snapped = self.snap_bounds(visible_bounds);
+            .record_painted(data, frame_index, tile.texture_id, frame_bytes);
 
         let sub_tile = if visible_bounds == image_bounds {
             tile
@@ -6008,24 +6942,7 @@ impl Window {
                 ..tile
             }
         };
-
-        let content_mask = self.snapped_content_mask();
-        let corner_radii = corner_radii
-            .clamp_radii_for_quad_size(visible_bounds.size)
-            .scale(self.scale_factor());
-        let opacity = self.element_opacity();
-
-        self.next_frame.scene.insert_primitive(PolychromeSprite {
-            order: 0,
-            pad: 0,
-            grayscale: grayscale.into(),
-            bounds: visible_bounds_snapped,
-            content_mask,
-            corner_radii,
-            tile: sub_tile,
-            opacity,
-        });
-        Ok(())
+        Ok(Some((sub_tile, visible_bounds)))
     }
 
     /// Paint a surface into the scene for the next frame at the current z-index.
@@ -6043,15 +6960,75 @@ impl Window {
 
         let bounds = self.snap_bounds(bounds);
         let content_mask = self.snapped_content_mask();
-        self.next_frame.scene.insert_primitive(PaintSurface {
+        // BUBBLE: inscrite avec son clip arrondi hérité.
+        self.insert_clipped_primitive(PaintSurface {
             order: 0,
             bounds,
             content_mask,
-            image_buffer,
+            content: crate::SurfaceContent::ImageBuffer(image_buffer),
+            // BUBBLE: posé par `insert_clipped_primitive` ; Metal ne le lit pas.
+            rounded_clip: 0,
+        });
+    }
+
+    /// BUBBLE: peint une texture du moteur de jeu, enregistrée auprès du moteur de rendu, comme
+    /// `paint_image` : `texture_bounds` (après `object_fit`) est découpé à `bounds`, l'élément.
+    ///
+    /// This method should only be called as part of the paint phase of element drawing.
+    pub fn paint_external_texture(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        texture_bounds: Bounds<Pixels>,
+        corner_radii: Corners<Pixels>,
+        texture: crate::ExternalTextureId,
+    ) {
+        use crate::PaintSurface;
+
+        self.invalidator.debug_assert_paint();
+
+        let visible_bounds = bounds.intersect(&texture_bounds);
+        if visible_bounds.size.width <= Pixels::ZERO
+            || visible_bounds.size.height <= Pixels::ZERO
+            || texture_bounds.size.width <= Pixels::ZERO
+            || texture_bounds.size.height <= Pixels::ZERO
+        {
+            return;
+        }
+        let source = Bounds {
+            origin: point(
+                (visible_bounds.origin.x - texture_bounds.origin.x) / texture_bounds.size.width,
+                (visible_bounds.origin.y - texture_bounds.origin.y) / texture_bounds.size.height,
+            ),
+            size: size(
+                visible_bounds.size.width / texture_bounds.size.width,
+                visible_bounds.size.height / texture_bounds.size.height,
+            ),
+        };
+        let corner_radii = corner_radii
+            .clamp_radii_for_quad_size(visible_bounds.size)
+            .scale(self.scale_factor());
+        let opacity = self.element_opacity();
+        let bounds = self.snap_bounds(visible_bounds);
+        let content_mask = self.snapped_content_mask();
+        // BUBBLE: inscrite avec son clip arrondi hérité.
+        self.insert_clipped_primitive(PaintSurface {
+            order: 0,
+            bounds,
+            content_mask,
+            content: crate::SurfaceContent::ExternalTexture(crate::ExternalTexturePaint {
+                texture,
+                source,
+                corner_radii,
+                opacity,
+            }),
+            rounded_clip: 0,
         });
     }
 
     /// Removes an image from the sprite atlas.
+    ///
+    /// BUBBLE: hors dessin, salit aussi la fenêtre, même si l'image n'était pas dans son atlas :
+    /// l'image suivante se dessine en entier, jamais présentée seule.
     pub fn drop_image(&mut self, data: Arc<RenderImage>) -> Result<()> {
         self.image_atlas_cache.request_drop(
             &data,
@@ -6059,6 +7036,15 @@ impl Window {
             &self.rendered_frame.painted_images,
             &self.next_frame.painted_images,
         );
+
+        // BUBBLE: une présentation seule ([`Self::request_present`]) ne doit jamais montrer un
+        // sprite retiré de l'atlas : sa tuile libérée peut servir à une autre image. Hors dessin,
+        // la fenêtre est donc salie : l'image suivante se dessine. Les vues gardées restent
+        // gardées (pas de `refresh`) : l'appelant ne peint déjà plus l'image. Pendant un dessin,
+        // sans effet : ce dessin pose sa propre scène.
+        if self.invalidator.not_drawing() {
+            self.invalidator.set_dirty(true);
+        }
 
         Ok(())
     }
@@ -6092,7 +7078,8 @@ impl Window {
     }
 
     /// Returns whether every frame of an image is present in the sprite atlas.
-    #[cfg(any(test, feature = "test-support"))]
+    // BUBBLE: réutilisé par le banc de durée de vie des tuiles applicatives.
+    #[cfg(any(test, feature = "test-support", feature = "atlas-inspection"))]
     pub fn has_image_atlas_entry(&self, data: &RenderImage) -> bool {
         data.frame_count() > 0
             && (0..data.frame_count()).all(|frame_index| {
@@ -6104,6 +7091,30 @@ impl Window {
                     .into(),
                 )
             })
+    }
+
+    /// BUBBLE: les styles demandés dans `request` gardent leurs longueurs au 1/64 de pixel de
+    /// design, `unit` pixels de l'appareil chacun, comme Blink met en page une boîte réduite par
+    /// `transform` CSS avant de la réduire ; `None` : au 1/64 de pixel de l'appareil.
+    pub fn with_layout_design_unit<R>(
+        &mut self,
+        unit: Option<f32>,
+        request: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        // INVARIANT: le moteur de mise en page est posé pendant le dessin, où se demandent les
+        // mises en page (`request_layout`).
+        let previous = self
+            .layout_engine
+            .as_mut()
+            .unwrap()
+            .replace_design_unit(unit);
+        let requested = request(self);
+        // INVARIANT: idem.
+        self.layout_engine
+            .as_mut()
+            .unwrap()
+            .replace_design_unit(previous);
+        requested
     }
 
     /// Add a node to the layout tree for the current frame. Takes the `Style` of the element for which
@@ -6239,6 +7250,37 @@ impl Window {
         self.layout_engine.as_ref().unwrap().node_count()
     }
 
+    /// BUBBLE: comme `request_measured_layout`, sans arrondir la taille mesurée au pixel de
+    /// l'appareil avant la mise en page : les bords de la feuille se calent après, comme en CSS
+    /// (scènes de `bubble-ui`). Les longueurs du style restent arrondies avant.
+    ///
+    /// This method should only be called as part of the request_layout or prepaint phase of element drawing.
+    pub fn request_measured_layout_unsnapped<F>(&mut self, style: Style, measure: F) -> LayoutId
+    where
+        F: Fn(Size<Option<Pixels>>, Size<AvailableSpace>, &mut Window, &mut App) -> Size<Pixels>
+            + 'static,
+    {
+        self.invalidator.debug_assert_prepaint();
+
+        let rem_size = self.rem_size();
+        let scale_factor = self.scale_factor();
+        let scope = self.element_id_stack.hash();
+        self.layout_engine
+            .as_mut()
+            .unwrap()
+            .request_keyed_measure_unsnapped(
+                scope,
+                &style,
+                rem_size,
+                scale_factor,
+                (),
+                |_, _| false,
+                move |_, known_dimensions, available_space, _, window, cx| {
+                    measure(known_dimensions, available_space, window, cx)
+                },
+            )
+    }
+
     /// Compute the layout for the given id within the given available space.
     /// This method is called for its side effect, typically by the framework prior to painting.
     /// After calling it, you can request the bounds of the given layout node id or any descendant.
@@ -6276,6 +7318,63 @@ impl Window {
         bounds
     }
 
+    /// BUBBLE: la racine d'un calque part d'un pixel entier, descendants compris.
+    /// À appeler pendant la demande de mise en page, avant le premier relevé de boîtes.
+    pub fn isolate_layout_origin(&mut self, id: LayoutId) {
+        self.invalidator.debug_assert_prepaint();
+        // INVARIANT: l'identifiant vient de `request_layout`, avec le même moteur de mise en page.
+        self.layout_engine
+            .as_mut()
+            .unwrap()
+            .isolate_layout_origin(id);
+    }
+
+    /// BUBBLE: largeur de la boîte de contenu d'un élément avant le calage de ses bords sur les
+    /// pixels de l'appareil (`layout_bounds` les cale comme Blink) : celle que la mesure d'un
+    /// texte a vue, où `bubble-ui` coupe ses lignes, comme Chromium coupe avant de caler.
+    ///
+    /// This method should only be called as part of element drawing.
+    pub fn content_width_unsnapped(&self, layout_id: LayoutId) -> Pixels {
+        self.invalidator.debug_assert_prepaint();
+        // INVARIANT: le moteur de mise en page est posé pendant tout le dessin, comme le suppose
+        // `layout_bounds`.
+        self.layout_engine
+            .as_ref()
+            .unwrap()
+            .content_width_unsnapped(layout_id, self.scale_factor())
+    }
+
+    /// BUBBLE: boîte de contenu avant le calage de ses bords, en pixels logiques. À appeler
+    /// pendant le prepaint de l'élément ou sa peinture, avec la boîte de bordure calée de la même
+    /// mise en page et ses décalages : `layout_bounds`, que GPUI appelle avant le prepaint de
+    /// l'élément, remplit ce qu'elle lit (le calque d'un défileur d'une scène réduite de
+    /// `bubble-ui` la lit au prepaint). Rend `None` si la boîte n'a pas encore été placée ou a
+    /// été invalidée depuis.
+    pub fn content_bounds_unsnapped(
+        &self,
+        layout_id: LayoutId,
+        painted: Bounds<Pixels>,
+    ) -> Option<Bounds<Pixels>> {
+        self.invalidator.debug_assert_paint_or_prepaint();
+        self.layout_engine.as_ref()?.content_bounds_unsnapped(
+            layout_id,
+            painted,
+            self.scale_factor(),
+        )
+    }
+
+    /// BUBBLE: défilement vertical maximal calculé par taffy, en pixels logiques.
+    /// À lire au pré-dessin, après la mise en page.
+    pub fn vertical_scroll_max(&mut self, layout_id: LayoutId) -> Pixels {
+        self.invalidator.debug_assert_prepaint();
+        let scale_factor = self.scale_factor();
+        // INVARIANT: comme pour `layout_bounds`, le moteur est posé pendant le dessin.
+        self.layout_engine
+            .as_mut()
+            .unwrap()
+            .vertical_scroll_max(layout_id, scale_factor)
+    }
+
     /// This method should be called during `prepaint`. You can use
     /// the returned [Hitbox] during `paint` or in an event handler
     /// to determine whether the inserted hitbox was the topmost.
@@ -6295,6 +7394,20 @@ impl Window {
         };
         self.next_frame.hitboxes.push(hitbox.clone());
         hitbox
+    }
+
+    /// BUBBLE: recalcule la zone de contrôle que lit le rappel `on_hit_test_window_control`.
+    /// Appelé après chaque écriture de `mouse_hit_test` et de `rendered_frame`, les deux seules
+    /// entrées du calcul de l'amont, qui se fait donc ici à l'identique ; sauf celle de `draw`
+    /// avant la peinture, qui vise `next_frame` : la zone attend l'échange de `end_frame`.
+    fn refresh_window_control_area(&self) {
+        let area = self
+            .rendered_frame
+            .window_control_hitboxes
+            .iter()
+            .find(|(_, hitbox)| self.mouse_hit_test.ids.contains(&hitbox.id))
+            .map(|(area, _)| *area);
+        self.window_control_area.set(area);
     }
 
     /// Set a hitbox which will act as a control area of the platform window.
@@ -6546,15 +7659,43 @@ impl Window {
         subscription
     }
 
+    // BUBBLE: HUD move and resize are pointer gestures, not GPUI drag-and-drop.
+    /// Sets or clears the cursor for a left-button gesture owned by the application.
+    pub fn set_pointer_gesture_cursor(&mut self, style: Option<CursorStyle>, cx: &mut App) {
+        if self.pointer_gesture_cursor != style {
+            self.pointer_gesture_cursor = style;
+            self.reset_cursor_style(cx);
+        }
+    }
+
+    // BUBBLE: the minimap resolves its cursor from map coordinates during dispatch.
+    /// Sets a cursor for the current pointer position until the next mouse move.
+    pub fn set_pointer_hover_cursor(&mut self, style: Option<CursorStyle>, cx: &mut App) {
+        self.pointer_hover_cursor = style;
+        self.reset_cursor_style(cx);
+    }
+
+    // BUBBLE: use the same resolution in the interaction bench and on the platform.
+    /// Returns the cursor selected for the current pointer position and gesture.
+    pub fn pointer_cursor(&self, cx: &App) -> HoverCursor {
+        cx.active_drag_cursor_style()
+            .or(self.pointer_gesture_cursor)
+            .or(self.pointer_hover_cursor)
+            .map(HoverCursor::Style)
+            .unwrap_or_else(|| self.hovered_cursor())
+    }
+
     fn reset_cursor_style(&self, cx: &mut App) {
         // Set the cursor only if we're the active window.
         if self.is_window_hovered() {
             // A drag can start before the next paint records its cursor in the frame.
-            let style = cx
-                .active_drag_cursor_style()
-                .or_else(|| self.rendered_frame.cursor_style(self))
-                .unwrap_or(CursorStyle::Arrow);
-            cx.platform.set_cursor_style(style);
+            // BUBBLE: pass the window scale when applying an application cursor image.
+            match self.pointer_cursor(cx) {
+                HoverCursor::Style(style) => cx.platform.set_cursor_style(style),
+                HoverCursor::Image(image) => {
+                    cx.platform.set_cursor_image(*image, self.scale_factor())
+                }
+            }
         }
     }
 
@@ -6567,6 +7708,7 @@ impl Window {
                 keystroke: keystroke.clone(),
                 is_held: false,
                 prefer_character_input: false,
+                number_row: None, // BUBBLE: Keystroke ne porte pas de position physique.
             }),
             cx,
         );
@@ -6825,6 +7967,14 @@ impl Window {
     /// through the ordinary mouse-event path.
     fn dispatch_touch_event(&mut self, event: &TouchEvent, cx: &mut App) {
         let mut event = event.clone();
+        // BUBBLE: The map may consume a completed swipe before GPUI recognizes a tap or pan.
+        if event.phase != crate::TouchPhase::Moved {
+            self.mouse_position = event.position;
+            self.dispatch_mouse_event(&event, cx);
+            if event.phase == crate::TouchPhase::Ended && self.default_prevented {
+                event.phase = crate::TouchPhase::Cancelled;
+            }
+        }
         if !self.touch_prediction_enabled {
             event.predicted_position = None;
         }
@@ -6950,7 +8100,12 @@ impl Window {
     }
 
     fn dispatch_mouse_event(&mut self, event: &dyn Any, cx: &mut App) {
+        if event.is::<MouseMoveEvent>() {
+            self.pointer_hover_cursor = None;
+        }
         self.mouse_hit_test = self.rendered_frame.hit_test(self.mouse_position());
+        // BUBBLE: suit `mouse_hit_test` ([`Window::refresh_window_control_area`]).
+        self.refresh_window_control_area();
 
         #[cfg(any(feature = "inspector", debug_assertions))]
         if self.is_inspector_picking(cx) {
@@ -7003,6 +8158,18 @@ impl Window {
             self.captured_hitbox = None;
         }
 
+        // BUBBLE: release also clears the cursor if the application gesture owner was dropped.
+        if self.pointer_gesture_cursor.is_some()
+            && (event
+                .downcast_ref::<MouseUpEvent>()
+                .is_some_and(|event| event.button == MouseButton::Left)
+                || event
+                    .downcast_ref::<MouseMoveEvent>()
+                    .is_some_and(|event| event.pressed_button != Some(MouseButton::Left)))
+        {
+            self.pointer_gesture_cursor = None;
+        }
+
         // Runs after the listeners so that a drag they start takes effect in this event. Resolving
         // the cursor any earlier would briefly select whatever is under the pointer instead.
         self.reset_cursor_style(cx);
@@ -7038,6 +8205,7 @@ impl Window {
         let dispatch_path = self.rendered_frame.dispatch_tree.dispatch_path(node_id);
 
         let mut keystroke: Option<Keystroke> = None;
+        let mut number_row = None; // BUBBLE: reste absent pour les modificateurs seuls.
 
         if let Some(event) = event.downcast_ref::<ModifiersChangedEvent>() {
             if event.modifiers.number_of_modifiers() == 0
@@ -7072,6 +8240,12 @@ impl Window {
         } else if let Some(key_down_event) = event.downcast_ref::<KeyDownEvent>() {
             self.pending_modifier.saw_other_input = true;
             keystroke = Some(key_down_event.keystroke.clone());
+            number_row = key_down_event
+                .number_row
+                .map(|index| crate::NumberRowPress {
+                    index,
+                    is_held: key_down_event.is_held,
+                });
             if key_down_event.keystroke.key_char.is_some()
                 && matches!(
                     cx.cursor_hide_mode,
@@ -7123,6 +8297,7 @@ impl Window {
         let match_result = self.rendered_frame.dispatch_tree.dispatch_key(
             currently_pending.keystrokes,
             keystroke.clone(),
+            number_row,
             &dispatch_path,
         );
 
@@ -7131,7 +8306,7 @@ impl Window {
             cx.propagate_event = true;
         }
 
-        if !match_result.pending.is_empty() {
+        if !match_result.pending.as_slice().is_empty() {
             let previous_timeout = currently_pending.timeout.take();
             currently_pending.keystrokes = match_result.pending;
             currently_pending.focus = self.focus;
@@ -7174,7 +8349,14 @@ impl Window {
         // Interceptors or replayed actions may have changed whether the input handler accepts text.
         let input_preference = self.input_preference(event, cx);
         if input_preference == InputPreference::KeyBindings {
+            // BUBBLE: filter at dispatch so the binding precedence and pending sequences are kept.
+            let is_held = event
+                .downcast_ref::<KeyDownEvent>()
+                .is_some_and(|event| event.is_held);
             for binding in match_result.bindings {
+                if is_held && !binding.repeat {
+                    continue;
+                }
                 self.dispatch_action_on_node(node_id, binding.action.as_ref(), cx);
                 if !cx.propagate_event {
                     self.dispatch_keystroke_observers(
@@ -7461,10 +8643,12 @@ impl Window {
         let dispatch_path = self.rendered_frame.dispatch_tree.dispatch_path(node_id);
 
         'replay: for replay in replays {
+            // BUBBLE: le rejeu d’un appui physique conserve sa position et sa répétition.
             let event = KeyDownEvent {
-                keystroke: replay.keystroke.clone(),
-                is_held: false,
+                keystroke: replay.keystroke,
+                is_held: replay.number_row.is_some_and(|row| row.is_held),
                 prefer_character_input: true,
+                number_row: replay.number_row.map(|row| row.index),
             };
 
             cx.propagate_event = true;
@@ -7472,7 +8656,7 @@ impl Window {
                 self.dispatch_action_on_node(node_id, binding.action.as_ref(), cx);
                 if !cx.propagate_event {
                     self.dispatch_keystroke_observers(
-                        &replay.keystroke,
+                        &event.keystroke,
                         InputPreference::KeyBindings,
                         Some(binding.action.as_ref()),
                         Vec::default(),
@@ -7486,10 +8670,10 @@ impl Window {
             if !cx.propagate_event {
                 continue 'replay;
             }
-            if let Some(input) = replay.keystroke.key_char.as_ref().cloned()
+            if let Some(input) = event.keystroke.key_char.as_deref()
                 && let Some(mut input_handler) = self.platform_window.take_input_handler()
             {
-                input_handler.dispatch_input(&input, self, cx);
+                input_handler.dispatch_input(input, self, cx);
                 self.platform_window.set_input_handler(input_handler)
             }
         }
@@ -8918,6 +10102,7 @@ mod tests {
     use smallvec::SmallVec;
 
     use crate::executor::TaskExt as _;
+
     use crate::{
         AnyWindowHandle, AppContext as _, AtlasKey, BackGestureEvent, BackGesturePhase, Bounds,
         ContentMask, Context, Corners, CursorStyle, DevicePixels, DispatchPhase, DragMoveEvent,
@@ -9599,9 +10784,9 @@ mod tests {
             (Duration::from_micros(33_332), Duration::from_micros(33_333)),
         ] {
             let mut pacer = super::FramePacer::default();
-            assert!(!pacer.should_defer(start, Some(interval)));
-            assert!(pacer.should_defer(start + elapsed / 2, Some(interval)));
-            assert!(!pacer.should_defer(start + elapsed, Some(interval)));
+            assert!(!pacer.should_defer(start, Some(interval), None));
+            assert!(pacer.should_defer(start + elapsed / 2, Some(interval), None));
+            assert!(!pacer.should_defer(start + elapsed, Some(interval), None));
         }
     }
 
@@ -9610,21 +10795,21 @@ mod tests {
         let start = super::Instant::now();
         let interval = Duration::from_micros(33_333);
         let mut pacer = super::FramePacer::default();
-        assert!(!pacer.should_defer(start, Some(interval)));
+        assert!(!pacer.should_defer(start, Some(interval), None));
         let delayed_frame = start + interval + Duration::from_millis(5);
-        assert!(!pacer.should_defer(delayed_frame, Some(interval)));
-        assert!(pacer.should_defer(start + interval + interval / 2, Some(interval)));
-        assert!(!pacer.should_defer(start + interval * 2, Some(interval)));
+        assert!(!pacer.should_defer(delayed_frame, Some(interval), None));
+        assert!(pacer.should_defer(start + interval + interval / 2, Some(interval), None));
+        assert!(!pacer.should_defer(start + interval * 2, Some(interval), None));
 
         // Even a stall just short of another full interval must not cause a burst.
         let after_stall = start + interval * 4 - Duration::from_millis(1);
-        assert!(!pacer.should_defer(after_stall, Some(interval)));
-        assert!(pacer.should_defer(after_stall + interval / 2, Some(interval)));
-        assert!(!pacer.should_defer(after_stall + interval, Some(interval)));
+        assert!(!pacer.should_defer(after_stall, Some(interval), None));
+        assert!(pacer.should_defer(after_stall + interval / 2, Some(interval), None));
+        assert!(!pacer.should_defer(after_stall + interval, Some(interval), None));
         // Mandatory presentation bypasses the limit and establishes a fresh cadence.
         let mandatory_frame = after_stall + interval + Duration::from_millis(2);
-        assert!(!pacer.should_defer(mandatory_frame, None));
-        assert!(pacer.should_defer(mandatory_frame + interval / 2, Some(interval)));
+        assert!(!pacer.should_defer(mandatory_frame, None, None));
+        assert!(pacer.should_defer(mandatory_frame + interval / 2, Some(interval), None));
     }
 
     #[test]
@@ -9655,8 +10840,7 @@ mod tests {
             assert_eq!(
                 super::minimum_frame_interval(
                     true,
-                    false,
-                    options.inactive_frame_interval,
+                    None,
                     options.low_power_frame_interval,
                     options.thermal_frame_interval,
                     ThermalState::Nominal,
@@ -9667,8 +10851,7 @@ mod tests {
             assert_eq!(
                 super::minimum_frame_interval(
                     true,
-                    false,
-                    options.inactive_frame_interval,
+                    None,
                     options.low_power_frame_interval,
                     options.thermal_frame_interval,
                     ThermalState::Serious,
@@ -9695,7 +10878,6 @@ mod tests {
             assert_eq!(
                 super::minimum_frame_interval(
                     true,
-                    true,
                     inactive,
                     low_power,
                     thermal,
@@ -9708,7 +10890,6 @@ mod tests {
         assert_eq!(
             super::minimum_frame_interval(
                 false,
-                true,
                 long,
                 long,
                 long,
@@ -10535,6 +11716,7 @@ mod tests {
                     keystroke: Keystroke::parse("down").expect("valid keystroke"),
                     is_held: false,
                     prefer_character_input: false,
+                    number_row: None, // BUBBLE: événement de test synthétique.
                 }),
                 cx,
             );
@@ -11461,7 +12643,7 @@ mod tests {
         assert_eq!(actual.thickness, expected.thickness);
         assert_eq!(actual.wavy, expected.wavy);
         assert_eq!(actual.color, expected.color);
-        assert_eq!(actual.pad, expected.pad);
+        assert_eq!(actual.rounded_clip, expected.rounded_clip);
     }
 
     fn underline_device_columns(underlines: &[Underline]) -> Vec<i32> {
@@ -12268,6 +13450,1413 @@ mod tests {
             .collect::<SmallVec<[image::Frame; 1]>>();
         Arc::new(RenderImage::new(frames))
     }
+
+    use super::PresentationCallback;
+
+    #[gpui::test]
+    fn test_window_control_hit_test_during_app_borrow(cx: &mut TestAppContext) {
+        use super::WindowControlArea;
+
+        struct TitleBar {
+            shown: bool,
+            // Zone que lit un `WM_NCHITTEST` reçu pendant la peinture (constat 1 de la revue
+            // 2026-11-29 0319 : elle tombait à `None` jusqu'à `end_frame`).
+            painted: Rc<Cell<Option<Option<WindowControlArea>>>>,
+        }
+        impl Render for TitleBar {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let bar = div().id("bar").w(px(100.)).h(px(30.));
+                let painted = Rc::clone(&self.painted);
+                let probe = canvas(
+                    |_, _, _| {},
+                    move |_, _, window, _| {
+                        let area = window
+                            .platform_window
+                            .as_test()
+                            .and_then(|test| test.simulate_hit_test_window_control());
+                        painted.set(Some(area));
+                    },
+                )
+                .absolute()
+                .size_full();
+                div()
+                    .size_full()
+                    .child(if self.shown {
+                        bar.window_control_area(WindowControlArea::Drag)
+                    } else {
+                        bar
+                    })
+                    .child(probe)
+            }
+        }
+
+        let painted = Rc::new(Cell::new(None));
+        let window = cx.add_window({
+            let painted = Rc::clone(&painted);
+            move |_, _| TitleBar {
+                shown: true,
+                painted,
+            }
+        });
+        let platform_window = cx.test_window(window.into());
+        // Zone rendue pendant un emprunt de l'`App`, comparée au calcul sur l'état de la fenêtre.
+        let probe = |cx: &mut TestAppContext, draw: bool| {
+            let expected = cx
+                .update_window(window.into(), |_, window, cx| {
+                    if draw {
+                        window.draw(cx).clear(cx);
+                    }
+                    window
+                        .rendered_frame
+                        .window_control_hitboxes
+                        .iter()
+                        .find(|(_, hitbox)| window.mouse_hit_test.ids.contains(&hitbox.id))
+                        .map(|(area, _)| *area)
+                })
+                .expect("window exists");
+            let app = cx.app.borrow_mut();
+            let area = platform_window.simulate_hit_test_window_control();
+            drop(app);
+            assert_eq!(area, expected);
+            area
+        };
+        // Zone avant, pendant la peinture puis après le dessin qui suit `step`.
+        type Step = dyn Fn(&mut TitleBar, &mut Window, &mut Context<TitleBar>);
+        let hit_test = |cx: &mut TestAppContext, step: &Step| {
+            window
+                .update(cx, |bar, window, cx| step(bar, window, cx))
+                .expect("window exists");
+            let before = probe(cx, false);
+            let after = probe(cx, true);
+            let painted = painted.take().expect("probe painted during the draw");
+            (before, painted, after)
+        };
+        let move_to = |position| {
+            move |_: &mut TitleBar, window: &mut Window, cx: &mut Context<TitleBar>| {
+                window.simulate_mouse_move(position, cx)
+            }
+        };
+
+        let drag = Some(WindowControlArea::Drag);
+        let (on_bar, outside) = (point(px(50.), px(10.)), point(px(50.), px(100.)));
+        assert_eq!(hit_test(cx, &move_to(outside)), (None, None, None));
+        assert_eq!(hit_test(cx, &move_to(on_bar)), (drag, drag, drag));
+        assert_eq!(hit_test(cx, &move_to(outside)), (None, None, None));
+        assert_eq!(hit_test(cx, &move_to(on_bar)), (drag, drag, drag));
+        // La barre disparaît sous une souris immobile : seul le dessin renouvelle la zone.
+        assert_eq!(
+            hit_test(cx, &|bar, _, _| bar.shown = false),
+            (drag, drag, None)
+        );
+    }
+
+    #[gpui::test]
+    fn test_content_bounds_unsnapped_during_prepaint(cx: &mut TestAppContext) {
+        use crate::{
+            App, Element, ElementId, GlobalElementId, InspectorElementId, LayoutId, Style,
+        };
+
+        type Seen = Rc<Cell<[Option<Bounds<Pixels>>; 2]>>;
+        struct Probe(Seen);
+        impl Element for Probe {
+            type RequestLayoutState = LayoutId;
+            type PrepaintState = ();
+            fn id(&self) -> Option<ElementId> {
+                None
+            }
+            fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+                None
+            }
+            fn request_layout(
+                &mut self,
+                _: Option<&GlobalElementId>,
+                _: Option<&InspectorElementId>,
+                window: &mut Window,
+                cx: &mut App,
+            ) -> (LayoutId, LayoutId) {
+                let mut style = Style::default();
+                style.size = size(px(40.25).into(), px(20.5).into());
+                style.padding.left = px(3.).into();
+                let id = window.request_layout(style, [], cx);
+                (id, id)
+            }
+            fn prepaint(
+                &mut self,
+                _: Option<&GlobalElementId>,
+                _: Option<&InspectorElementId>,
+                bounds: Bounds<Pixels>,
+                id: &mut LayoutId,
+                window: &mut Window,
+                _: &mut App,
+            ) {
+                let [_, painted] = self.0.get();
+                self.0
+                    .set([window.content_bounds_unsnapped(*id, bounds), painted]);
+            }
+            fn paint(
+                &mut self,
+                _: Option<&GlobalElementId>,
+                _: Option<&InspectorElementId>,
+                bounds: Bounds<Pixels>,
+                id: &mut LayoutId,
+                _: &mut (),
+                window: &mut Window,
+                _: &mut App,
+            ) {
+                let [prepainted, _] = self.0.get();
+                self.0
+                    .set([prepainted, window.content_bounds_unsnapped(*id, bounds)]);
+            }
+        }
+        struct Host(Seen);
+        impl Render for Host {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().pl(px(10.5)).child(Probe(Rc::clone(&self.0)))
+            }
+        }
+
+        let seen: Seen = Rc::new(Cell::new([None; 2]));
+        let window = cx.add_window({
+            let seen = Rc::clone(&seen);
+            move |_, _| Host(seen)
+        });
+        cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
+            .expect("window exists");
+        let [prepainted, painted] = seen.get();
+        let expected = Bounds::new(point(px(13.5), px(0.)), size(px(37.25), px(20.5)));
+        assert_eq!((prepainted, painted), (Some(expected), Some(expected)));
+    }
+
+    #[test]
+    fn frame_throttle_rounds_deadlines_to_the_nearest_display_tick() {
+        let start = super::Instant::now();
+        for (refresh_rate, cap) in [(144, 120), (165, 60), (60, 30), (60, 15)] {
+            let second = Duration::from_secs(1);
+            let refresh = second / refresh_rate;
+            let limit = second / cap;
+            let mut pacer = super::FramePacer::default();
+            let count = (0..refresh_rate * 10)
+                .filter(|tick| {
+                    let now = start + second * *tick / refresh_rate;
+                    !pacer.should_defer(now, Some(limit), Some(refresh))
+                })
+                .count();
+            assert!(
+                (cap as usize * 10).abs_diff(count) <= 1,
+                "{count} frames for {cap} fps on a {refresh_rate} Hz display over ten seconds"
+            );
+        }
+    }
+
+    #[test]
+    fn user_frame_limits_compose_with_focus_and_visibility() {
+        let foreground = Some(Duration::from_millis(16));
+        let slower = Some(Duration::from_millis(33));
+        let faster = Some(Duration::from_millis(8));
+        for (fg, bg, inactive) in [
+            (foreground, slower, slower),
+            (foreground, faster, foreground),
+            (foreground, None, foreground),
+            (None, slower, slower),
+            (None, None, None),
+        ] {
+            let limits = super::FrameRateLimits {
+                foreground: fg,
+                background: bg,
+            };
+            assert_eq!(limits.minimum_interval(true, true), fg);
+            assert_eq!(limits.minimum_interval(false, true), inactive);
+            assert_eq!(limits.minimum_interval(true, false), inactive);
+        }
+    }
+
+    #[gpui::test]
+    fn pacing_a_window_without_moving_system_focus(cx: &mut TestAppContext) {
+        // Le mode test dessine lors du vidage des effets, hors du pacer.
+        cx.app.borrow_mut().mode = crate::app::GpuiMode::Production;
+        let limits = super::FrameRateLimits {
+            foreground: None,
+            background: Some(Duration::from_secs(3600)),
+        };
+        let window = cx
+            .app
+            .borrow_mut()
+            .open_window_sync(
+                WindowOptions {
+                    inactive_frame_interval: None,
+                    ..Default::default()
+                },
+                |_, cx| cx.new(|_| EmptyView),
+            )
+            .unwrap();
+        let platform_window = cx.test_window(window.into());
+        platform_window.simulate_active_status_change(false);
+        platform_window.simulate_frame_request(RequestFrameOptions::default());
+
+        let idle_wakes = platform_window.frame_wake_count();
+        window
+            .update(cx, |_, window, _| {
+                window.set_frame_rate_limits(Some(limits));
+                window.set_frame_pacing_active_override(Some(false));
+            })
+            .unwrap();
+        platform_window.simulate_frame_request(RequestFrameOptions::default());
+        assert_eq!(platform_window.frame_wake_count(), idle_wakes);
+
+        for bypass_background in [true, false] {
+            let called = Rc::new(Cell::new(false));
+            window
+                .update(cx, |_, window, _| {
+                    window.on_next_frame({
+                        let called = Rc::clone(&called);
+                        move |_, _| called.set(true)
+                    });
+                })
+                .unwrap();
+            platform_window.simulate_frame_request(RequestFrameOptions::default());
+            assert!(!called.get());
+            window
+                .update(cx, |_, window, _| {
+                    if bypass_background {
+                        window.set_frame_pacing_active_override(Some(true));
+                    } else {
+                        window.set_frame_rate_limits(None);
+                    }
+                    assert!(!window.is_window_active());
+                })
+                .unwrap();
+            platform_window.simulate_frame_request(RequestFrameOptions::default());
+            assert!(called.get());
+            window
+                .update(cx, |_, window, _| {
+                    window.set_frame_pacing_active_override(None)
+                })
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn frame_work_draws_before_presenting() {
+        use super::{FrameNeeds, FrameWork, frame_work};
+        // (dirty, force_render, require_presentation, needs_present, high_rate_input)
+        let cases = [
+            ((true, false, false, false, false), FrameWork::Draw),
+            ((false, true, false, false, false), FrameWork::Draw),
+            ((false, false, false, true, false), FrameWork::Present),
+            ((false, false, true, false, false), FrameWork::Present),
+            ((false, false, false, false, true), FrameWork::Present),
+            ((true, false, false, true, false), FrameWork::Draw),
+            ((false, true, false, true, false), FrameWork::Draw),
+            ((false, false, false, false, false), FrameWork::Idle),
+        ];
+        for ((dirty, force_render, require_presentation, needs_present, high_rate_input), work) in
+            cases
+        {
+            let needs = FrameNeeds {
+                dirty,
+                force_render,
+                require_presentation,
+                needs_present,
+                high_rate_input,
+            };
+            assert_eq!(frame_work(needs), work, "{needs:?}");
+        }
+    }
+
+    /// Compte ses rendus, relève le numéro d'image au prépaint de son canvas et y libère l'image
+    /// qu'on lui a confiée.
+    struct FrameProbe {
+        // BUBBLE: sonde de présentation pour les tests de fenêtre.
+        after_present: Option<PresentationCallback>,
+        renders: Rc<Cell<usize>>,
+        painted: Rc<Cell<Option<u64>>>,
+        drop_on_paint: Rc<Cell<Option<std::sync::Arc<crate::RenderImage>>>>,
+    }
+
+    impl Render for FrameProbe {
+        fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            if let Some(callback) = self.after_present.take() {
+                // BUBBLE: la sonde s'inscrit pendant le dessin de la vue.
+                window.observe_presentation(callback);
+            }
+            self.renders.set(self.renders.get() + 1);
+            let (painted, drop_on_paint) = (self.painted.clone(), self.drop_on_paint.clone());
+            div().size_full().child(
+                canvas(
+                    move |_, window, _| {
+                        painted.set(Some(window.frame_serial()));
+                        if let Some(image) = drop_on_paint.take() {
+                            window.drop_image(image).unwrap();
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .size_full(),
+            )
+        }
+    }
+
+    struct Probe {
+        window: crate::WindowHandle<FrameProbe>,
+        renders: Rc<Cell<usize>>,
+        painted: Rc<Cell<Option<u64>>>,
+        drop_on_paint: Rc<Cell<Option<std::sync::Arc<crate::RenderImage>>>>,
+    }
+
+    fn test_image() -> std::sync::Arc<crate::RenderImage> {
+        let pixel = image::Rgba([0, 0, 0, 0]);
+        let frame = image::Frame::new(image::ImageBuffer::from_pixel(1, 1, pixel));
+        std::sync::Arc::new(crate::RenderImage::new(smallvec::SmallVec::from_elem(
+            frame, 1,
+        )))
+    }
+
+    /// Une fenêtre de sonde active (sans la retenue des fenêtres inactives), en mode production
+    /// (les effets ne dessinent pas, seule l'image dessine), au repos : ses images en attente
+    /// sont servies.
+    fn open_frame_probe(cx: &mut TestAppContext) -> Probe {
+        cx.app.borrow_mut().mode = crate::app::GpuiMode::Production;
+        let renders = Rc::new(Cell::new(0));
+        let painted = Rc::new(Cell::new(None));
+        let drop_on_paint = Rc::new(Cell::new(None));
+        let window = cx.add_window({
+            let (renders, painted) = (renders.clone(), painted.clone());
+            let drop_on_paint = drop_on_paint.clone();
+            move |_, _| FrameProbe {
+                after_present: None, // BUBBLE: sans sonde par défaut.
+                renders,
+                painted,
+                drop_on_paint,
+            }
+        });
+        let test_window = cx.test_window(window.into());
+        test_window.simulate_active_status_change(true);
+        test_window.simulate_frame_request(RequestFrameOptions::default());
+        test_window.simulate_frame_request(RequestFrameOptions::default());
+        window
+            .update(cx, |_, window, _| {
+                assert!(!window.invalidator.is_dirty() && !window.needs_present.get());
+            })
+            .unwrap();
+        Probe {
+            window,
+            renders,
+            painted,
+            drop_on_paint,
+        }
+    }
+
+    #[gpui::test]
+    fn frame_callback_runs_after_submission_and_only_once(cx: &mut TestAppContext) {
+        let Probe { window, .. } = open_frame_probe(cx);
+        let test_window = cx.test_window(window.into());
+        let presented = test_window.presented_frames();
+        let observed = Rc::new(Cell::new(None));
+        let presented_window = cx.test_window(window.into());
+        window
+            .update(cx, |probe, _, cx| {
+                let observed = Rc::clone(&observed);
+                let test_window = presented_window;
+                probe.after_present = Some(Box::new(move |_, submitted| {
+                    if !submitted {
+                        assert_eq!(test_window.presented_frames(), presented);
+                        return true;
+                    }
+                    assert_eq!(observed.replace(Some(test_window.presented_frames())), None);
+                    false
+                }));
+                cx.notify();
+            })
+            .unwrap();
+        assert_eq!(observed.get(), None);
+
+        test_window.reject_next_presentation();
+        test_window.simulate_frame_request(RequestFrameOptions::default());
+        assert_eq!(observed.get(), None);
+        window
+            .update(cx, |_, window, _| window.request_present())
+            .unwrap();
+        test_window.simulate_frame_request(RequestFrameOptions::default());
+        assert_eq!(observed.get(), Some(presented + 1));
+        window
+            .update(cx, |_, window, _| window.request_present())
+            .unwrap();
+        test_window.simulate_frame_request(RequestFrameOptions::default());
+        assert_eq!(test_window.presented_frames(), presented + 2);
+        assert_eq!(observed.get(), Some(presented + 1));
+
+        // Le panneau retiré entre deux soumissions abandonne son rappel.
+        window
+            .update(cx, |probe, _, cx| {
+                probe.after_present = Some(Box::new(|_, submitted| {
+                    assert!(!submitted);
+                    false
+                }));
+                cx.notify();
+            })
+            .unwrap();
+        test_window.reject_next_presentation();
+        test_window.simulate_frame_request(RequestFrameOptions::default());
+        window
+            .update(cx, |_, window, _| window.request_present())
+            .unwrap();
+        test_window.simulate_frame_request(RequestFrameOptions::default());
+        assert_eq!(test_window.presented_frames(), presented + 3);
+    }
+
+    #[gpui::test]
+    fn frame_reveals_cached_child_in_the_current_draw(cx: &mut TestAppContext) {
+        struct Child(Rc<Cell<f32>>);
+        impl Render for Child {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().bg(crate::red()).opacity(self.0.get())
+            }
+        }
+
+        struct Root {
+            child: crate::Entity<Child>,
+            reveal: bool,
+        }
+        impl Render for Root {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                if std::mem::take(&mut self.reveal) {
+                    self.child.read(cx).0.set(1.);
+                    window.repaint_child_in_current_frame(self.child.entity_id());
+                }
+                div().child(
+                    self.child
+                        .clone()
+                        .cached(crate::StyleRefinement::default().size(px(100.))),
+                )
+            }
+        }
+
+        let window = cx.add_window(|_, cx| Root {
+            child: cx.new(|_| Child(Rc::new(Cell::new(1. / 255.)))),
+            reveal: false,
+        });
+        let draw_alpha = |cx: &mut TestAppContext| {
+            cx.update_window(window.into(), |_, window, cx| {
+                window.draw(cx).clear(cx);
+                window.rendered_frame.scene.quads[0].background.solid.a
+            })
+            .unwrap()
+        };
+        assert_eq!(draw_alpha(cx), 1. / 255.);
+        window
+            .update(cx, |root, _, cx| {
+                root.reveal = true;
+                cx.notify();
+            })
+            .unwrap();
+        assert_eq!(draw_alpha(cx), 1.);
+    }
+
+    #[gpui::test]
+    fn present_requested_by_a_frame_callback_skips_the_draw(cx: &mut TestAppContext) {
+        let Probe {
+            window, renders, ..
+        } = open_frame_probe(cx);
+        let test_window = cx.test_window(window.into());
+        let (rendered, presented) = (renders.get(), test_window.presented_frames());
+
+        window
+            .update(cx, |_, window, _| {
+                window.on_next_frame(|window, _| window.request_present())
+            })
+            .unwrap();
+        test_window.simulate_frame_request(RequestFrameOptions::default());
+        assert_eq!(
+            renders.get(),
+            rendered,
+            "a present-only frame must not draw"
+        );
+        assert_eq!(test_window.presented_frames(), presented + 1);
+
+        // A view notified by a later callback of the same frame wins: full draw.
+        window
+            .update(cx, |_, window, cx| {
+                let view = cx.entity_id();
+                window.on_next_frame(|window, _| window.request_present());
+                window.on_next_frame(move |_, cx| cx.notify(view));
+            })
+            .unwrap();
+        test_window.simulate_frame_request(RequestFrameOptions::default());
+        assert_eq!(
+            renders.get(),
+            rendered + 1,
+            "an invalidation must draw the frame"
+        );
+        assert_eq!(test_window.presented_frames(), presented + 2);
+
+        // Nothing requested: nothing presented.
+        test_window.simulate_frame_request(RequestFrameOptions::default());
+        assert_eq!(test_window.presented_frames(), presented + 2);
+    }
+
+    #[gpui::test]
+    fn present_requested_outside_a_frame_wakes_an_idle_window(cx: &mut TestAppContext) {
+        let Probe {
+            window, renders, ..
+        } = open_frame_probe(cx);
+        let test_window = cx.test_window(window.into());
+        let (rendered, presented) = (renders.get(), test_window.presented_frames());
+        let wakes = test_window.frame_wake_count();
+
+        window
+            .update(cx, |_, window, _| window.request_present())
+            .unwrap();
+        assert!(
+            test_window.frame_wake_count() > wakes,
+            "a present request must wake an idle window's frame source"
+        );
+        test_window.simulate_frame_request(RequestFrameOptions::default());
+        assert_eq!(renders.get(), rendered);
+        assert_eq!(test_window.presented_frames(), presented + 1);
+    }
+
+    #[gpui::test]
+    fn relaxed_present_schedules_one_wake_at_deadline_without_rearming(cx: &mut TestAppContext) {
+        let Probe {
+            window, renders, ..
+        } = open_frame_probe(cx);
+        let test_window = cx.test_window(window.into());
+        let (rendered, presented) = (renders.get(), test_window.presented_frames());
+        let wakes = test_window.frame_wake_count();
+
+        window
+            .update(cx, |_, window, _| {
+                window.request_present_relaxed();
+                window.request_present_relaxed();
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            test_window.frame_wake_count(),
+            wakes,
+            "request_present_relaxed must not wake the platform immediately"
+        );
+
+        let half = super::RELAXED_PRESENT_WAIT / 2;
+        cx.background_executor.advance_clock(half);
+        cx.run_until_parked();
+        test_window.simulate_frame_request(RequestFrameOptions::default());
+        test_window.simulate_frame_request(RequestFrameOptions::default());
+        assert_eq!(test_window.presented_frames(), presented);
+        assert_eq!(
+            test_window.frame_wake_count(),
+            wakes,
+            "ticks before RELAXED_PRESENT_WAIT must not re-arm an immediate wake"
+        );
+
+        cx.background_executor
+            .advance_clock(super::RELAXED_PRESENT_WAIT - half);
+        cx.run_until_parked();
+        assert_eq!(
+            test_window.frame_wake_count(),
+            wakes + 1,
+            "exactly one wake must fire at the relaxed deadline"
+        );
+        test_window.simulate_frame_request(RequestFrameOptions::default());
+        assert_eq!(renders.get(), rendered);
+        assert_eq!(test_window.presented_frames(), presented + 1);
+
+        test_window.simulate_frame_request(RequestFrameOptions::default());
+        assert_eq!(test_window.presented_frames(), presented + 1);
+        assert_eq!(test_window.frame_wake_count(), wakes + 1);
+
+        // Une présentation normale avant l'échéance annule tout réveil différé superflu.
+        let wakes = test_window.frame_wake_count();
+        window
+            .update(cx, |_, window, _| {
+                window.request_present_relaxed();
+                window.request_present();
+            })
+            .unwrap();
+        let wakes_after_present_req = test_window.frame_wake_count();
+        assert!(wakes_after_present_req > wakes);
+        test_window.simulate_frame_request(RequestFrameOptions::default());
+        assert_eq!(test_window.presented_frames(), presented + 2);
+        cx.background_executor
+            .advance_clock(super::RELAXED_PRESENT_WAIT);
+        cx.run_until_parked();
+        assert_eq!(
+            test_window.frame_wake_count(),
+            wakes_after_present_req,
+            "an earlier presentation must prevent a late wake at the old deadline"
+        );
+    }
+
+    #[gpui::test]
+    fn frame_serial_is_shared_by_a_frame_and_never_by_a_later_draw(cx: &mut TestAppContext) {
+        let Probe {
+            window, painted, ..
+        } = open_frame_probe(cx);
+        let test_window = cx.test_window(window.into());
+        let seen = Rc::new(Cell::new(None));
+        let watch = |cx: &mut TestAppContext, notify: bool| {
+            window
+                .update(cx, |_, window, cx| {
+                    let (view, seen) = (cx.entity_id(), seen.clone());
+                    window.on_next_frame(move |window, cx| {
+                        seen.set(Some(window.frame_serial()));
+                        if notify {
+                            cx.notify(view);
+                        }
+                    });
+                })
+                .unwrap();
+        };
+
+        watch(cx, true);
+        test_window.simulate_frame_request(RequestFrameOptions::default());
+        let serial = seen.get().expect("the frame callback ran");
+        assert_eq!(
+            painted.get(),
+            Some(serial),
+            "a frame's draw reads its callbacks' serial"
+        );
+
+        // A draw outside a frame (key event on a dirty window, window opening).
+        cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
+            .unwrap();
+        assert_ne!(
+            painted.get(),
+            Some(serial),
+            "a draw outside the frame reads another serial"
+        );
+
+        watch(cx, false);
+        test_window.simulate_frame_request(RequestFrameOptions::default());
+        assert_ne!(
+            seen.get(),
+            Some(serial),
+            "the next frame reads another serial"
+        );
+    }
+
+    #[gpui::test]
+    fn dropping_an_image_outside_a_draw_redraws_the_window(cx: &mut TestAppContext) {
+        let Probe {
+            window, renders, ..
+        } = open_frame_probe(cx);
+        let test_window = cx.test_window(window.into());
+        let rendered = renders.get();
+
+        window
+            .update(cx, |_, window, _| {
+                window.drop_image(test_image()).unwrap();
+                assert!(
+                    window.invalidator.is_dirty(),
+                    "dropping an image must dirty the window"
+                );
+                window.request_present();
+            })
+            .unwrap();
+        test_window.simulate_frame_request(RequestFrameOptions::default());
+        assert_eq!(
+            renders.get(),
+            rendered + 1,
+            "the frame after a dropped image must draw, never present the old scene"
+        );
+    }
+
+    #[gpui::test]
+    fn dropping_an_image_during_a_draw_leaves_the_window_clean(cx: &mut TestAppContext) {
+        let Probe {
+            window,
+            renders,
+            drop_on_paint,
+            ..
+        } = open_frame_probe(cx);
+        let test_window = cx.test_window(window.into());
+
+        drop_on_paint.set(Some(test_image()));
+        window.update(cx, |_, _, cx| cx.notify()).unwrap();
+        test_window.simulate_frame_request(RequestFrameOptions::default());
+        let rendered = renders.get();
+        assert!(drop_on_paint.take().is_none(), "the draw dropped the image");
+        window
+            .update(cx, |_, window, _| {
+                assert!(
+                    !window.invalidator.is_dirty(),
+                    "an image dropped during a draw must not dirty the window"
+                );
+            })
+            .unwrap();
+        test_window.simulate_frame_request(RequestFrameOptions::default());
+        assert_eq!(
+            renders.get(),
+            rendered,
+            "the next frame has nothing to draw"
+        );
+    }
+
+    #[gpui::test]
+    fn present_request_never_lifts_the_throttle(cx: &mut TestAppContext) {
+        cx.app.borrow_mut().mode = crate::app::GpuiMode::Production;
+        // Keep the throttle closed without depending on short wall-clock deadlines.
+        let window = cx
+            .app
+            .borrow_mut()
+            .open_window_sync(
+                WindowOptions {
+                    inactive_frame_interval: Some(Duration::from_secs(3600)),
+                    ..Default::default()
+                },
+                |_, cx| cx.new(|_| EmptyView),
+            )
+            .expect("open inactive test window");
+        let test_window = cx.test_window(window.into());
+        test_window.simulate_active_status_change(false);
+        test_window.simulate_frame_request(RequestFrameOptions::default());
+        let presented = test_window.presented_frames();
+
+        window
+            .update(cx, |_, window, _| window.request_present())
+            .unwrap();
+        test_window.simulate_frame_request(RequestFrameOptions::default());
+        assert_eq!(
+            test_window.presented_frames(),
+            presented,
+            "a present request must wait for the throttled frame slot"
+        );
+        window
+            .update(cx, |_, window, _| {
+                assert!(window.needs_present.get(), "the deferred request is kept");
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn view_animation_requests_one_more_draw(cx: &mut TestAppContext) {
+        #[derive(Default)]
+        struct Animate {
+            frames: u8,
+            request_again: bool,
+        }
+        impl Render for Animate {
+            fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.frames += 1;
+                if std::mem::take(&mut self.request_again) {
+                    window.request_view_animation_frame();
+                }
+                div()
+            }
+        }
+
+        struct Root(crate::Entity<Animate>);
+        impl Render for Root {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().child(
+                    self.0
+                        .clone()
+                        .cached(crate::StyleRefinement::default().size(px(100.))),
+                )
+            }
+        }
+
+        // En mode production, le vidage des effets ne dessine pas à la place de la plateforme.
+        cx.app.borrow_mut().mode = crate::app::GpuiMode::Production;
+        let window = cx.add_window(|_, cx| Root(cx.new(|_| Animate::default())));
+        let mut platform = cx.test_window(window.into());
+        platform.simulate_active_status_change(true);
+        platform.simulate_frame_request(RequestFrameOptions::default());
+        let (view, draws) = window
+            .update(cx, |root, window, _| {
+                (root.0.clone(), window.track_opening_draws())
+            })
+            .unwrap();
+        let before = cx.update(|cx| {
+            view.update(cx, |view, cx| {
+                view.request_again = true;
+                cx.notify();
+                view.frames
+            })
+        });
+
+        platform.simulate_frame_request(RequestFrameOptions::default());
+        assert_eq!(draws.finish().count, 1);
+        assert_eq!(cx.read(|cx| view.read(cx).frames), before + 1);
+        let dirty = window
+            .update(cx, |_, window, _| window.invalidator.is_dirty())
+            .unwrap();
+        platform.simulate_input(PlatformInput::ModifiersChanged(
+            crate::ModifiersChangedEvent {
+                modifiers: crate::Modifiers {
+                    shift: true,
+                    ..Default::default()
+                },
+                capslock: Default::default(),
+            },
+        ));
+        assert_eq!((dirty, draws.finish().count), (false, 0));
+
+        platform.simulate_frame_request(RequestFrameOptions::default());
+        assert_eq!(draws.finish().count, 1);
+        assert_eq!(cx.read(|cx| view.read(cx).frames), before + 2);
+        assert!(
+            !window
+                .update(cx, |_, window, _| window.invalidator.is_dirty())
+                .unwrap()
+        );
+
+        let wakes = platform.frame_wake_count();
+        platform.simulate_frame_request(RequestFrameOptions::default());
+        assert_eq!(draws.finish().count, 0);
+        assert_eq!(platform.frame_wake_count(), wakes);
+    }
+
+    #[gpui::test]
+    fn a_raw_touch_listener_only_consumes_the_claimed_release(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, _| RawTouchListener { taps: 0 });
+        dispatch_touch(window, cx, TouchId(1), TouchPhase::Started, 10.);
+        dispatch_touch(window, cx, TouchId(1), TouchPhase::Ended, 10.);
+        dispatch_touch(window, cx, TouchId(2), TouchPhase::Started, 30.);
+        dispatch_touch(window, cx, TouchId(2), TouchPhase::Ended, 30.);
+        window
+            .update(cx, |view, _, _| assert_eq!(view.taps, 1))
+            .unwrap();
+    }
+
+    struct RawTouchListener {
+        taps: usize,
+    }
+
+    impl Render for RawTouchListener {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .id("raw-touch")
+                .size_full()
+                .on_click(cx.listener(|this, _, _, _| this.taps += 1))
+                .child(canvas(
+                    |_, _, _| (),
+                    |_, _, window, _| {
+                        window.on_mouse_event(|event: &TouchEvent, phase, window, _| {
+                            if phase == DispatchPhase::Capture
+                                && event.phase == TouchPhase::Ended
+                                && event.id == TouchId(2)
+                            {
+                                window.prevent_default();
+                            }
+                        });
+                    },
+                ))
+        }
+    }
+
+    /// BUBBLE: tri des clips arrondis hérités, dans une fenêtre arrondie (rayon 20) habillée
+    /// d'un conteneur de même boîte. Une primitive loin des coins ne porte aucun clip ; celle
+    /// qui touche un coin porte celui de la fenêtre ; une case arrondie au milieu n'a qu'un
+    /// niveau, la même sur un coin en a un de plus ; avec une bordure, le clip est la boîte
+    /// de remplissage et son rayon celui du coin moins la bordure. L'habillage quitte la
+    /// chaîne quand son arc est bien en deçà de celui de la fenêtre (rayon 3), il y reste
+    /// quand les deux arcs sont voisins (rayon 18).
+    #[gpui::test]
+    fn test_rounded_clips_only_where_a_corner_cuts(cx: &mut TestAppContext) {
+        struct Nested {
+            wrapper_radius: f32,
+        }
+
+        impl Render for Nested {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let fill = |left: f32, top: f32, side: f32| {
+                    div()
+                        .absolute()
+                        .left(px(left))
+                        .top(px(top))
+                        .size(px(side))
+                        .bg(crate::red())
+                };
+                let container = |left: f32, top: f32, side: f32| {
+                    div()
+                        .absolute()
+                        .left(px(left))
+                        .top(px(top))
+                        .size(px(side))
+                        .overflow_hidden()
+                        .rounded(px(10.))
+                        .child(div().size_full().bg(crate::blue()))
+                };
+                div()
+                    .size(px(200.))
+                    .overflow_hidden()
+                    .rounded(px(20.))
+                    .child(
+                        div()
+                            .size_full()
+                            .relative()
+                            .overflow_hidden()
+                            .rounded(px(self.wrapper_radius))
+                            // Au milieu, puis sur le coin haut gauche.
+                            .child(fill(75., 75., 50.))
+                            .child(fill(0., 0., 30.))
+                            // Case loin des coins, case sur le coin bas gauche, case à bordure.
+                            .child(container(60., 100., 80.))
+                            .child(container(0., 140., 60.))
+                            .child(
+                                container(120., 0., 60.)
+                                    .border_4()
+                                    .border_color(crate::black()),
+                            ),
+                    )
+            }
+        }
+
+        for (wrapper_radius, corner_fill, corner_slot, clips) in [
+            (3., vec![20.], vec![10., 20.], 4),
+            (18., vec![18., 20.], vec![10., 18., 20.], 5),
+        ] {
+            let window = cx.add_window(move |_, _| Nested { wrapper_radius });
+            cx.update_window(window.into(), |_, window, cx| {
+                window.draw(cx).clear(cx);
+                let scale = window.scale_factor();
+                let scene = &window.rendered_frame.scene;
+                // Rayons des clips qui découpent le quad d'origine donnée, du plus proche au
+                // plus lointain, en pixels logiques.
+                let radii = |left: f32, top: f32| {
+                    let quad = scene
+                        .quads
+                        .iter()
+                        .find(|quad| {
+                            quad.bounds.origin.x.0 == left * scale
+                                && quad.bounds.origin.y.0 == top * scale
+                        })
+                        .expect("a quad at this origin");
+                    let mut radii = Vec::new();
+                    let mut index = quad.rounded_clip();
+                    while index != 0 {
+                        let clip = scene.rounded_clips[index as usize];
+                        radii.push(clip.shape.corner_radii.top_left.0 / scale);
+                        index = clip.parent;
+                    }
+                    radii
+                };
+                assert_eq!(radii(75., 75.), [0f32; 0]);
+                assert_eq!(radii(0., 0.), corner_fill);
+                assert_eq!(radii(60., 100.), [10.]);
+                assert_eq!(radii(0., 140.), corner_slot);
+                // Bordure de 4 : le fond de la case est à (124, 4), son clip a un rayon de 6.
+                assert_eq!(radii(124., 4.), [6.]);
+                assert_eq!(window.rounded_clip_count(), clips);
+            })
+            .expect("draw the nested containers");
+        }
+    }
+
+    /// BUBBLE: la clé de cache d'une vue suit un ancêtre arrondi lointain. Quatre habillages
+    /// arrondis au coin bas droit seulement séparent la vue de la fenêtre sur la pile, sans
+    /// couper son fond, posé en haut à gauche : seul l'arc de la fenêtre le coupe. Quand cet
+    /// arc change, la vue se redessine avec le nouveau, au lieu de rejouer l'ancien.
+    #[gpui::test]
+    fn test_cached_view_follows_a_far_rounded_ancestor(cx: &mut TestAppContext) {
+        struct Wrapped {
+            child: crate::Entity<Fill>,
+            radius: Pixels,
+        }
+
+        impl Render for Wrapped {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let wrapper = || div().size_full().overflow_hidden().rounded_br(px(18.));
+                let view = self
+                    .child
+                    .clone()
+                    .cached(crate::StyleRefinement::default().size(px(200.)));
+                let inner = wrapper().child(wrapper().child(view));
+                div()
+                    .size(px(200.))
+                    .overflow_hidden()
+                    .rounded(self.radius)
+                    .child(wrapper().child(wrapper().child(inner)))
+            }
+        }
+
+        struct Fill {
+            renders: Rc<Cell<usize>>,
+        }
+
+        impl Render for Fill {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.renders.set(self.renders.get() + 1);
+                div().size(px(50.)).bg(crate::red())
+            }
+        }
+
+        /// Rayon, en pixels logiques, de l'unique clip du fond de la vue.
+        fn radius(window: &Window) -> f32 {
+            let scene = &window.rendered_frame.scene;
+            let quad = scene
+                .quads
+                .first()
+                .expect("the cached view paints its fill");
+            let clip = scene.rounded_clips[quad.rounded_clip() as usize];
+            assert_eq!(clip.parent, 0, "only the window cuts the fill");
+            clip.shape.corner_radii.top_left.0 / window.scale_factor()
+        }
+
+        let renders = Rc::new(Cell::new(0));
+        let window = cx.add_window({
+            let renders = renders.clone();
+            move |_, cx| Wrapped {
+                child: cx.new(|_| Fill { renders }),
+                radius: px(20.),
+            }
+        });
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+            assert_eq!(radius(window), 20.);
+            let rendered = renders.get();
+            window.draw(cx).clear(cx);
+            assert_eq!(renders.get(), rendered, "the view is replayed, not redrawn");
+            assert_eq!(radius(window), 20.);
+        })
+        .expect("draw the cached view twice");
+
+        let rendered = renders.get();
+        window
+            .update(cx, |wrapped, _, cx| {
+                wrapped.radius = px(26.);
+                cx.notify();
+            })
+            .expect("change the window's radius");
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+            assert_eq!(
+                renders.get(),
+                rendered + 1,
+                "the far ancestor's new rounding redraws the view"
+            );
+            assert_eq!(radius(window), 26.);
+        })
+        .expect("draw after the radius change");
+    }
+
+    /// BUBBLE: une vue en cache rejouée sous d'autres arrondis que ceux de son dernier dessin
+    /// est redessinée à la frame suivante. L'ancêtre annonce un rayon au prépaint et en
+    /// applique un autre à la peinture, comme le fait un style de survol, connu seulement
+    /// après le test de la souris.
+    #[gpui::test]
+    fn test_cached_view_redrawn_after_paint_only_rounding(cx: &mut TestAppContext) {
+        struct PaintRounding {
+            child: crate::AnyElement,
+            radius: Rc<Cell<f32>>,
+        }
+
+        impl crate::Element for PaintRounding {
+            type RequestLayoutState = ();
+            type PrepaintState = ();
+
+            fn id(&self) -> Option<crate::ElementId> {
+                None
+            }
+
+            fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+                None
+            }
+
+            fn request_layout(
+                &mut self,
+                _: Option<&crate::GlobalElementId>,
+                _: Option<&crate::InspectorElementId>,
+                window: &mut Window,
+                cx: &mut crate::App,
+            ) -> (crate::LayoutId, ()) {
+                (self.child.request_layout(window, cx), ())
+            }
+
+            fn prepaint(
+                &mut self,
+                _: Option<&crate::GlobalElementId>,
+                _: Option<&crate::InspectorElementId>,
+                bounds: Bounds<Pixels>,
+                _: &mut (),
+                window: &mut Window,
+                cx: &mut crate::App,
+            ) {
+                let mask = Some(ContentMask { bounds });
+                window.with_rounded_content_mask(mask, crate::Corners::all(px(20.)), |window| {
+                    self.child.prepaint(window, cx);
+                });
+            }
+
+            fn paint(
+                &mut self,
+                _: Option<&crate::GlobalElementId>,
+                _: Option<&crate::InspectorElementId>,
+                bounds: Bounds<Pixels>,
+                _: &mut (),
+                _: &mut (),
+                window: &mut Window,
+                cx: &mut crate::App,
+            ) {
+                let mask = Some(ContentMask { bounds });
+                let radii = crate::Corners::all(px(self.radius.get()));
+                window.with_rounded_content_mask(mask, radii, |window| {
+                    self.child.paint(window, cx);
+                });
+            }
+        }
+
+        struct Hovered {
+            child: crate::Entity<Fill>,
+            radius: Rc<Cell<f32>>,
+        }
+
+        impl Render for Hovered {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                PaintRounding {
+                    child: self
+                        .child
+                        .clone()
+                        .cached(crate::StyleRefinement::default().size(px(200.)))
+                        .into_any_element(),
+                    radius: self.radius.clone(),
+                }
+            }
+        }
+
+        struct Fill {
+            renders: Rc<Cell<usize>>,
+        }
+
+        impl Render for Fill {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.renders.set(self.renders.get() + 1);
+                div().size_full().bg(crate::red())
+            }
+        }
+
+        let renders = Rc::new(Cell::new(0));
+        let radius = Rc::new(Cell::new(20.));
+        let window = cx.add_window({
+            let (renders, radius) = (renders.clone(), radius.clone());
+            move |_, cx| Hovered {
+                child: cx.new(|_| Fill { renders }),
+                radius,
+            }
+        });
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+            window.draw(cx).clear(cx);
+        })
+        .expect("draw the cached view twice");
+
+        // Le prépaint annonce encore 20 : la vue est rejouée, puis notifiée parce que la
+        // peinture a appliqué 30.
+        let rendered = renders.get();
+        radius.set(30.);
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+            assert_eq!(
+                renders.get(),
+                rendered,
+                "the prepaint predicts the old rounding"
+            );
+        })
+        .expect("replay under another rounding");
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+            assert!(
+                renders.get() > rendered,
+                "replayed under another rounding, the view is redrawn"
+            );
+            let scene = &window.rendered_frame.scene;
+            let quad = scene
+                .quads
+                .first()
+                .expect("the cached view paints its fill");
+            let clip = scene.rounded_clips[quad.rounded_clip() as usize];
+            assert_eq!(
+                clip.shape.corner_radii.top_left.0,
+                30. * window.scale_factor()
+            );
+        })
+        .expect("draw the notified view");
+    }
+
+    /// BUBBLE: une vue en cache dans un conteneur arrondi qui découpe. Rejouée sans être
+    /// redessinée, sa primitive garde le même clip arrondi, repris par valeur dans la table de
+    /// la nouvelle scène ; quand l'arrondi du conteneur change, la vue se redessine (clé de
+    /// cache). L'image des deux scènes est comparée sur un vrai device par
+    /// `inherited_rounded_clips_cut_corners_only` de `gpui_wgpu`.
+    #[gpui::test]
+    fn test_cached_view_keeps_inherited_rounded_clip(cx: &mut TestAppContext) {
+        struct Container {
+            child: crate::Entity<Filling>,
+            radius: Pixels,
+        }
+
+        impl Render for Container {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .size(px(100.))
+                    .overflow_hidden()
+                    .rounded(self.radius)
+                    .child(
+                        self.child
+                            .clone()
+                            .cached(crate::StyleRefinement::default().size(px(100.))),
+                    )
+            }
+        }
+
+        struct Filling {
+            renders: Rc<Cell<usize>>,
+        }
+
+        impl Render for Filling {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.renders.set(self.renders.get() + 1);
+                // Un fond plein jusque dans les coins du conteneur.
+                div().size_full().bg(crate::red())
+            }
+        }
+
+        /// Formes qui découpent le fond de la vue dans la frame dessinée, de la plus proche à
+        /// la plus lointaine.
+        fn clips(window: &Window) -> Vec<crate::RoundedClipShape> {
+            let scene = &window.rendered_frame.scene;
+            let quad = scene
+                .quads
+                .first()
+                .expect("the cached view paints its fill");
+            let mut shapes = Vec::new();
+            let mut index = quad.rounded_clip();
+            while index != 0 {
+                let clip = scene.rounded_clips[index as usize];
+                shapes.push(clip.shape);
+                index = clip.parent;
+            }
+            shapes
+        }
+
+        let renders = Rc::new(Cell::new(0));
+        let window = cx.add_window({
+            let renders = renders.clone();
+            move |_, cx| Container {
+                child: cx.new(|_| Filling { renders }),
+                radius: px(20.),
+            }
+        });
+
+        let first = cx
+            .update_window(window.into(), |_, window, cx| {
+                window.draw(cx).clear(cx);
+                let first = clips(window);
+                assert_eq!(first.len(), 1);
+                assert!(first[0].corner_radii.top_left.0 > 0.);
+
+                let rendered = renders.get();
+                window.draw(cx).clear(cx);
+                assert_eq!(renders.get(), rendered, "the view is replayed, not redrawn");
+                assert_eq!(clips(window), first);
+                first
+            })
+            .expect("draw the cached view twice");
+
+        // Le changement redessine la fenêtre de lui-même ; la frame demandée ensuite rejoue la
+        // vue avec son nouveau clip.
+        let rendered = renders.get();
+        window
+            .update(cx, |container, _, cx| {
+                container.radius = px(30.);
+                cx.notify();
+            })
+            .expect("change the container's radius");
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+            assert_eq!(
+                renders.get(),
+                rendered + 1,
+                "a new rounding redraws the view"
+            );
+            let radius = clips(window)[0].corner_radii.top_left.0;
+            assert_eq!(radius, first[0].corner_radii.top_left.0 * 1.5);
+        })
+        .expect("draw after the radius change");
+    }
+
+    #[gpui::test]
+    fn scrolled_slots_cannot_paint_lines_outside_viewport(cx: &mut TestAppContext) {
+        let frame = image::Frame::new(image::ImageBuffer::from_pixel(
+            1,
+            1,
+            image::Rgba([255, 0, 0, 255]),
+        ));
+        let icon = Arc::new(crate::RenderImage::new(smallvec::smallvec![frame]));
+        let view = cx.add_window(move |_, _| {
+            PaintTestView(Rc::new(move |window| {
+                let viewport = Bounds::new(point(px(10.), px(20.25)), size(px(120.), px(50.)));
+                let draw_slot = |window: &mut Window, y: f32, dimmed: bool| {
+                    let bounds = Bounds::new(point(px(20.), px(y)), size(px(41.), px(41.)));
+                    let paint = |window: &mut Window| {
+                        window.with_rounded_content_mask(
+                            Some(ContentMask { bounds }),
+                            crate::Corners::all(px(4.)),
+                            |window| {
+                                window.paint_quad(crate::fill(bounds, crate::rgb(0x5a_b4_ff)));
+                                window
+                                    .paint_image_with_effects(
+                                        bounds,
+                                        bounds,
+                                        crate::Corners::default(),
+                                        &icon,
+                                        0,
+                                        crate::ImageEffects::default(),
+                                    )
+                                    .unwrap();
+                            },
+                        );
+                    };
+                    if dimmed {
+                        window.with_opacity_layer(0.28, paint);
+                    } else {
+                        paint(window);
+                    }
+                };
+                window.with_content_mask(Some(ContentMask { bounds: viewport }), |window| {
+                    window.next_frame.scene.clear();
+                    draw_slot(window, 28.25, false);
+                    assert_eq!(window.next_frame.scene.polychrome_sprites.len(), 1);
+                    assert_eq!(window.next_frame.scene.quads.len(), 1);
+                    let sprite = &window.next_frame.scene.polychrome_sprites[0];
+                    assert_eq!(
+                        sprite.bounds,
+                        sprite.bounds.intersect(&sprite.content_mask.bounds)
+                    );
+
+                    for (y, dimmed) in [
+                        (-40.25, false),
+                        (80.25, false),
+                        (87.25, true),
+                        (142.75, false),
+                    ] {
+                        draw_slot(window, y, dimmed);
+                        assert_eq!(
+                            window.next_frame.scene.polychrome_sprites.len(),
+                            1,
+                            "une icône à y={y} est entièrement hors de la grille"
+                        );
+                        assert_eq!(
+                            window.next_frame.scene.quads.len(),
+                            1,
+                            "un fond de case à y={y} est entièrement hors de la grille"
+                        );
+                        assert_eq!(
+                            window.next_frame.scene.opacity_layers.len(),
+                            0,
+                            "un calque d'opacité à y={y} est entièrement hors de la grille"
+                        );
+                    }
+                });
+            }))
+        });
+        for scale in [1., 1.25, 1.5] {
+            cx.simulate_window_scale_factor_change(view.into(), scale);
+            cx.update_window(view.into(), |_, window, cx| window.draw(cx).clear(cx))
+                .unwrap();
+        }
+    }
 }
 
 #[cfg(all(test, any(feature = "inspector", debug_assertions)))]
@@ -12429,5 +15018,168 @@ mod inspector_tests {
             }
         })
         .expect("closed inspector has no bookkeeping and no style overrides");
+    }
+
+    // BUBBLE: vérifie qu'une vue mise en cache (`Entity::cached`) peinte dans
+    // `Window::with_opacity_layer` ne réutilise jamais des indices de sous-scène dans la scène
+    // racine, redessine hors sous-pixel à l'entrée en calque et reprend son cache au retour à 1.
+    #[gpui::test]
+    fn test_cached_view_inside_opacity_layer(cx: &mut TestAppContext) {
+        use crate::{
+            AnyElement, Element, ElementId, GlobalElementId, InspectorElementId, IntoElement,
+            LayoutId, canvas,
+        };
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        struct OpacityWrap {
+            opacity: Rc<Cell<f32>>,
+            child: AnyElement,
+        }
+
+        impl Element for OpacityWrap {
+            type RequestLayoutState = ();
+            type PrepaintState = ();
+
+            fn id(&self) -> Option<ElementId> {
+                None
+            }
+
+            fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+                None
+            }
+
+            fn request_layout(
+                &mut self,
+                _id: Option<&GlobalElementId>,
+                _inspector_id: Option<&InspectorElementId>,
+                window: &mut Window,
+                cx: &mut App,
+            ) -> (LayoutId, ()) {
+                (self.child.request_layout(window, cx), ())
+            }
+
+            fn prepaint(
+                &mut self,
+                _id: Option<&GlobalElementId>,
+                _inspector_id: Option<&InspectorElementId>,
+                _bounds: Bounds<Pixels>,
+                _: &mut (),
+                window: &mut Window,
+                cx: &mut App,
+            ) {
+                self.child.prepaint(window, cx);
+            }
+
+            fn paint(
+                &mut self,
+                _id: Option<&GlobalElementId>,
+                _inspector_id: Option<&InspectorElementId>,
+                _bounds: Bounds<Pixels>,
+                _: &mut (),
+                _: &mut (),
+                window: &mut Window,
+                cx: &mut App,
+            ) {
+                window.with_opacity_layer(self.opacity.get(), |window| {
+                    self.child.paint(window, cx);
+                });
+            }
+        }
+
+        struct Child {
+            renders: usize,
+            last_subpixel: Rc<Cell<bool>>,
+        }
+
+        impl Render for Child {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.renders += 1;
+                let last_subpixel = Rc::clone(&self.last_subpixel);
+                // Quatre quads (plus que la seule opération OpacityLayer de la scène racine) pour
+                // déclencher un dépassement immédiat si le cache rejouait une plage de sous-scène.
+                div()
+                    .size_full()
+                    .child(div().size(px(10.)).bg(crate::rgb(0xff0000)))
+                    .child(div().size(px(10.)).bg(crate::rgb(0x00ff00)))
+                    .child(div().size(px(10.)).bg(crate::rgb(0x0000ff)))
+                    .child(div().size(px(10.)).bg(crate::rgb(0xffffff)))
+                    .child(canvas(
+                        |_, _, _| {},
+                        move |_, _, window, _| {
+                            last_subpixel
+                                .set(window.should_use_subpixel_rendering(FontId(0), px(14.)));
+                        },
+                    ))
+            }
+        }
+
+        struct Root {
+            opacity: Rc<Cell<f32>>,
+            child: crate::Entity<Child>,
+        }
+
+        impl Render for Root {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                OpacityWrap {
+                    opacity: Rc::clone(&self.opacity),
+                    child: self
+                        .child
+                        .clone()
+                        .cached(crate::StyleRefinement::default().size(px(100.)))
+                        .into_any_element(),
+                }
+            }
+        }
+
+        let opacity = Rc::new(Cell::new(1.));
+        let last_subpixel = Rc::new(Cell::new(true));
+        let child = cx.new(|_| Child {
+            renders: 0,
+            last_subpixel: Rc::clone(&last_subpixel),
+        });
+        let window = cx.add_window({
+            let opacity = Rc::clone(&opacity);
+            let child = child.clone();
+            move |_, _| Root { opacity, child }
+        });
+
+        let draw_once = |cx: &mut TestAppContext| -> (usize, usize, usize, usize) {
+            cx.update_window(window.into(), |_, window, cx| {
+                window.draw(cx).clear(cx);
+                let scene = &window.rendered_frame.scene;
+                let sub_quads = scene
+                    .opacity_layer_scenes
+                    .first()
+                    .map_or(0, |sub| sub.quads.len());
+                (
+                    scene.quads.len(),
+                    scene.opacity_layers.len(),
+                    sub_quads,
+                    child.read(cx).renders,
+                )
+            })
+            .expect("draw window")
+        };
+
+        // Opaque : rendu une fois puis réutilisé par le cache.
+        assert_eq!(draw_once(cx), (4, 0, 0, 1));
+        assert_eq!(draw_once(cx), (4, 0, 0, 1));
+
+        // Entrée en calque d'opacité depuis une frame opaque en cache : rejeu sûr sur la frame de
+        // transition puis redessin hors sous-pixel dès la frame suivante.
+        opacity.set(0.5);
+        assert_eq!(draw_once(cx), (0, 1, 4, 1));
+        assert_eq!(draw_once(cx), (0, 1, 4, 2));
+        assert!(!last_subpixel.get());
+
+        // Frame suivante toujours dans le calque : jamais d'indice hors bornes.
+        assert_eq!(draw_once(cx), (0, 1, 4, 3));
+        assert!(!last_subpixel.get());
+
+        // Retour à opacité 1 : redessin dans la scène racine, puis reprise du cache.
+        opacity.set(1.);
+        assert_eq!(draw_once(cx), (4, 0, 0, 4));
+        assert_eq!(draw_once(cx), (4, 0, 0, 4));
     }
 }

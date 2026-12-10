@@ -786,6 +786,21 @@ pub struct Background {
     pad: u32,
 }
 
+// BUBBLE: le mot de bourrage de l'amont, que ni le Rust ni les shaders ne lisaient, porte dans
+// un `Quad` de la scène l'indice de son clip arrondi hérité (`Scene::rounded_clips`,
+// `Quad::rounded_clip`) : le quad garde ses 160 octets et sa disposition. Hors de la scène il
+// reste à zéro : le fond d'un style n'a pas de clip, et l'égalité de deux fonds de style ne
+// change pas.
+impl Background {
+    pub(crate) fn rounded_clip(&self) -> u32 {
+        self.pad
+    }
+
+    pub(crate) fn set_rounded_clip(&mut self, index: u32) {
+        self.pad = index;
+    }
+}
+
 impl std::fmt::Debug for Background {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self.tag {

@@ -9,9 +9,9 @@ use std::{
 
 use crate::{
     App, Asset, Bounds, Element, GlobalElementId, Hitbox, InspectorElementId, InteractiveElement,
-    Interactivity, LayoutId, Pixels, Point, Radians, SharedString, Size, SpriteAnimation,
-    StyleRefinement, Styled, TransformationMatrix, Window, ease_in_out, ease_out_quint, heartbeat,
-    linear, point, px, quadratic, radians, size,
+    Interactivity, LayoutId, Pixels, Point, Radians, ScaledPixels, SharedString, Size,
+    SpriteAnimation, StyleRefinement, Styled, TransformationMatrix, Window, ease_in_out,
+    ease_out_quint, heartbeat, linear, point, px, quadratic, radians, size,
 };
 use gpui_util::ResultExt;
 
@@ -327,12 +327,24 @@ impl Transformation {
         center: Point<Pixels>,
         scale_factor: f32,
     ) -> TransformationMatrix {
+        // BUBBLE: même calcul, partagé avec les images (`matrix_around`).
+        self.matrix_around(center.scale(scale_factor), scale_factor)
+    }
+
+    /// BUBBLE: la transformation en pixels de l'écran, autour de `pivot` déjà en pixels de
+    /// l'écran : les images le prennent sur les bornes arrondies au pixel, pour qu'un miroir
+    /// retombe sur la grille des pixels.
+    pub(crate) fn matrix_around(
+        self,
+        pivot: Point<ScaledPixels>,
+        scale_factor: f32,
+    ) -> TransformationMatrix {
         //Note: if you read this as a sequence of matrix multiplications, start from the bottom
         TransformationMatrix::unit()
-            .translate(center.scale(scale_factor) + self.translate.scale(scale_factor))
+            .translate(pivot + self.translate.scale(scale_factor))
             .rotate(self.rotate)
             .scale(self.scale)
-            .translate(center.scale(-scale_factor))
+            .translate(point(ScaledPixels(-pivot.x.0), ScaledPixels(-pivot.y.0)))
     }
 }
 

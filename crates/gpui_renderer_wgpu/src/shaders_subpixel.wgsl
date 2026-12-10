@@ -9,7 +9,7 @@ struct SubpixelSpriteFragmentOutput {
 
 @fragment
 fn fs_subpixel_sprite(input: MonoSpriteVarying) -> SubpixelSpriteFragmentOutput {
-    var sample = textureSample(t_sprite, s_sprite, input.tile_position).rgb;
+    var sample = textureSample(t_sprite, s_sprite, clamp(input.tile_position, input.tile_clamp.xy, input.tile_clamp.zw)).rgb;
     if (gamma_params.is_bgr != 0u) {
         sample = sample.bgr;
     }
@@ -22,6 +22,7 @@ fn fs_subpixel_sprite(input: MonoSpriteVarying) -> SubpixelSpriteFragmentOutput 
 
     var out = SubpixelSpriteFragmentOutput();
     out.foreground = vec4<f32>(input.color.rgb, 1.0);
-    out.alpha = vec4<f32>(input.color.a * alpha_corrected, 1.0);
+    // BUBBLE: clip arrondi hérité, sur la couverture de chaque canal.
+    out.alpha = vec4<f32>(input.color.a * alpha_corrected * rounded_clip_coverage(input.position.xy, input.rounded_clip), 1.0);
     return out;
 }

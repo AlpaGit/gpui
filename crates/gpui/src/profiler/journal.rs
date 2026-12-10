@@ -164,6 +164,8 @@ pub enum FrameSkipReason {
     NoRenderNeeded,
     /// An inactive window deferred drawing.
     InactiveFrameRateLimit,
+    /// BUBBLE: un plafond choisi par le joueur a différé la frame.
+    UserFrameRateLimit,
     /// Thermal throttling deferred drawing.
     ThermalFrameRateLimit,
     /// Low power mode deferred drawing.
@@ -443,6 +445,7 @@ impl ForegroundRunnableCounter {
     }
 
     fn finished(&self) {
+        // BUBBLE: Rust 1.100 (lint deprecated : fetch_update renommé try_update en 1.99).
         let _ = self
             .0
             .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {

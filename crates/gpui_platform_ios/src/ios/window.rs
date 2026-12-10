@@ -1003,8 +1003,9 @@ impl PlatformWindow for IosWindow {
         self.appearance_changed_callback.set(callback);
     }
 
-    fn draw(&self, scene: &Scene) {
-        self.renderer.lock().draw(scene);
+    // BUBBLE: transmet le résultat de la soumission Metal.
+    fn draw(&self, scene: &Scene) -> bool {
+        self.renderer.lock().draw(scene)
     }
 
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {

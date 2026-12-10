@@ -7,9 +7,22 @@
 
 @group(1) @binding(0) var<storage, read> b_quads: array<Quad>;
 @group(1) @binding(0) var<storage, read> b_shadows: array<Shadow>;
+@group(1) @binding(0) var<storage, read> b_path_tiles: array<PathTile>;
+@group(1) @binding(1) var<storage, read> b_path_curves: array<PathCurve>;
+@group(1) @binding(2) var<storage, read> b_path_paints: array<PathPaint>;
 @group(1) @binding(0) var<storage, read> b_underlines: array<Underline>;
 @group(1) @binding(0) var<storage, read> b_mono_sprites: array<MonochromeSprite>;
 @group(1) @binding(0) var<storage, read> b_poly_sprites: array<PolychromeSprite>;
+// BUBBLE: images teintées ou transformées.
+@group(1) @binding(0) var<storage, read> b_poly_effect_sprites: array<PolychromeEffectSprite>;
+
+// BUBBLE: table des clips arrondis hérités (`Scene::rounded_clips`), dans le groupe des
+// globales : un tampon de stockage que le renderer agrandit au besoin, sans plafond.
+@group(0) @binding(2) var<storage, read> b_rounded_clips: array<RoundedClip>;
+
+fn load_rounded_clip(index: u32) -> RoundedClip {
+    return b_rounded_clips[index];
+}
 
 fn load_quad(instance_id: u32) -> Quad {
     return b_quads[instance_id];
@@ -18,10 +31,6 @@ fn load_quad(instance_id: u32) -> Quad {
 fn load_shadow(instance_id: u32) -> Shadow {
     return b_shadows[instance_id];
 }
-
-@group(1) @binding(0) var<storage, read> b_path_tiles: array<PathTile>;
-@group(1) @binding(1) var<storage, read> b_path_curves: array<PathCurve>;
-@group(1) @binding(2) var<storage, read> b_path_paints: array<PathPaint>;
 
 fn load_path_tile(instance_id: u32) -> PathTile {
     return b_path_tiles[instance_id];
@@ -45,4 +54,8 @@ fn load_mono_sprite(instance_id: u32) -> MonochromeSprite {
 
 fn load_poly_sprite(instance_id: u32) -> PolychromeSprite {
     return b_poly_sprites[instance_id];
+}
+
+fn load_poly_effect_sprite(instance_id: u32) -> PolychromeEffectSprite {
+    return b_poly_effect_sprites[instance_id];
 }

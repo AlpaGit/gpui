@@ -30,6 +30,8 @@ test-support = [
     "dep:web-time",
 ]
 bench-support = ["profiler", "dep:criterion", "dep:bench_metrics"]
+# BUBBLE: contrôle des tuiles depuis un banc applicatif, sans le harnais de tests de GPUI.
+atlas-inspection = []
 # Preserve the published feature name while consumers migrate to `bench-support`.
 bench = ["bench-support"]
 inspector = ["gpui_macros/inspector"]

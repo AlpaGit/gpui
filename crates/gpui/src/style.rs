@@ -684,6 +684,41 @@ impl Style {
         }
     }
 
+    /// BUBBLE: rayons des coins de [`Self::overflow_mask`], pour
+    /// `Window::with_rounded_content_mask` : ceux de l'élément quand il découpe sur ses deux
+    /// axes, diminués de la bordure si elle se voit (le masque est alors la boîte de
+    /// remplissage), comme le rayon intérieur en CSS. Un seul rayon par coin : entre deux
+    /// bordures inégales la plus large compte, sans ellipse. Nuls si un axe déborde.
+    pub fn overflow_corner_radii(
+        &self,
+        bounds: Bounds<Pixels>,
+        rem_size: Pixels,
+    ) -> Corners<Pixels> {
+        if self.overflow.x == Overflow::Visible || self.overflow.y == Overflow::Visible {
+            return Corners::default();
+        }
+        let radii = self
+            .corner_radii
+            .to_pixels(rem_size)
+            .clamp_radii_for_quad_size(bounds.size);
+        if !self
+            .border_color
+            .is_some_and(|color| !color.is_transparent())
+        {
+            return radii;
+        }
+        let border = self.border_widths.to_pixels(rem_size);
+        let inner = |radius: Pixels, first: Pixels, second: Pixels| {
+            (radius - first.max(second)).max(Pixels::ZERO)
+        };
+        Corners {
+            top_left: inner(radii.top_left, border.top, border.left),
+            top_right: inner(radii.top_right, border.top, border.right),
+            bottom_right: inner(radii.bottom_right, border.bottom, border.right),
+            bottom_left: inner(radii.bottom_left, border.bottom, border.left),
+        }
+    }
+
     /// Paints the background of an element styled with this style.
     pub fn paint(
         &self,

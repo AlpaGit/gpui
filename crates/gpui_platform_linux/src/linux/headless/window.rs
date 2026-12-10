@@ -190,7 +190,10 @@ impl PlatformWindow for HeadlessWindow {
 
     fn on_appearance_changed(&self, _callback: Box<dyn FnMut()>) {}
 
-    fn draw(&self, _scene: &Scene) {}
+    // BUBBLE: aucune présentation au compositeur dans une fenêtre hors écran.
+    fn draw(&self, _scene: &Scene) -> bool {
+        false
+    }
 
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
         Arc::new(HeadlessAtlas::default())

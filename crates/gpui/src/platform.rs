@@ -1,6 +1,9 @@
 mod app_menu;
 mod keyboard;
 mod keystroke;
+// BUBBLE: conversions partagées entre les backends et leurs tests sans dépendance native.
+#[doc(hidden)]
+pub mod number_row;
 mod platform_info;
 
 #[cfg(all(target_os = "linux", feature = "wayland"))]
@@ -53,7 +56,7 @@ use futures::channel::oneshot;
 use gpui_scheduler::Instant;
 pub use gpui_scheduler::RunnableMeta;
 use gpui_util::collections::FxHashMap;
-#[cfg(any(test, feature = "test-support", feature = "bench-support"))]
+// BUBBLE: plus réservé aux tests, `PlatformWindow::render_to_image` s'en sert toujours.
 use image::RgbaImage;
 use image::codecs::{gif::GifDecoder, webp::WebPDecoder};
 use image::{DynamicImage, Frame, Rgba};
@@ -618,6 +621,11 @@ pub trait Platform: 'static {
     fn path_for_auxiliary_executable(&self, name: &str) -> Result<PathBuf>;
 
     fn set_cursor_style(&self, style: CursorStyle);
+
+    /// Set an application cursor, or use the pointing hand on backends without image cursors.
+    fn set_cursor_image(&self, _image: crate::CursorImage, _scale: f32) {
+        self.set_cursor_style(CursorStyle::PointingHand);
+    }
 
     /// Hides the mouse cursor until the user moves the mouse over one of
     /// this application's windows.
@@ -1414,7 +1422,8 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     }
     fn on_appearance_changed(&self, callback: Box<dyn FnMut()>);
     fn on_button_layout_changed(&self, _callback: Box<dyn FnMut()>) {}
-    fn draw(&self, scene: &Scene);
+    /// BUBBLE: Soumet la scène et indique si le compositeur l'a reçue.
+    fn draw(&self, scene: &Scene) -> bool;
     fn schedule_frame(&self) {}
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas>;
     fn is_subpixel_rendering_supported(&self) -> bool;
@@ -1548,7 +1557,7 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     /// Renders the given scene to a texture and returns the pixel data as an RGBA image.
     /// This does not present the frame to screen - useful for visual testing where we want
     /// to capture what would be rendered without displaying it or requiring the window to be visible.
-    #[cfg(any(test, feature = "test-support"))]
+    /// BUBBLE: hors des tests aussi, pour la capture de l'UI par le jeu (banc de parité).
     fn render_to_image(&self, _scene: &Scene) -> Result<RgbaImage> {
         anyhow::bail!("render_to_image not implemented for this platform")
     }
@@ -1608,6 +1617,14 @@ pub struct GpuStatsUnsupported;
 /// Previously an enum with a single variant, now simplified to a direct type alias.
 #[doc(hidden)]
 pub type RunnableVariant = Runnable<RunnableMeta>;
+
+/// BUBBLE: frontière des rappels de fond et des minuteurs, avec la mesure habituelle.
+pub fn run_background_runnable(runnable: RunnableVariant) {
+    let meta = runnable.metadata();
+    crate::profiler::update_running_task(meta.spawned, meta.location);
+    gpui_scheduler::run_background_runnable(runnable);
+    crate::profiler::save_task_timing();
+}
 
 #[doc(hidden)]
 pub type TimerResolutionGuard = gpui_util::Deferred<Box<dyn FnOnce() + Send>>;
@@ -1702,6 +1719,12 @@ pub trait PlatformTextSystem: Send + Sync {
     /// Returns the dilation level to use for a glyph painted in the given color.
     fn glyph_dilation_for_color(&self, _color: Hsla) -> u8 {
         0
+    }
+    /// BUBBLE: octets et face de la police chargée `font_id`, repli du système compris, pour
+    /// les textes que le jeu rend lui-même (contour, ombre, emoji en COLR v1, `bubble-ui`).
+    /// `None` : une plateforme qui ne lit pas ses polices dans des fichiers.
+    fn font_data(&self, _font_id: FontId) -> Option<crate::FontData> {
+        None
     }
 }
 
@@ -1934,7 +1957,13 @@ pub trait PlatformAtlas {
     /// since the last call.
     fn take_glyphs_invalidated(&self) -> bool;
 
-    #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
+    // BUBBLE: les bancs applicatifs peuvent interroger une tuile sans le harnais de tests.
+    #[cfg(any(
+        test,
+        feature = "test-support",
+        feature = "bench-support",
+        feature = "atlas-inspection"
+    ))]
     fn contains(&self, _key: &AtlasKey) -> bool {
         false
     }
@@ -2154,7 +2183,12 @@ impl PlatformAtlas for HeadlessAtlas {
         self.glyphs_invalidated.take()
     }
 
-    #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
+    #[cfg(any(
+        test,
+        feature = "test-support",
+        feature = "bench-support",
+        feature = "atlas-inspection"
+    ))]
     fn contains(&self, key: &AtlasKey) -> bool {
         self.state.lock().contains(key)
     }
@@ -2868,6 +2902,11 @@ pub struct WindowOptions {
     /// The longest applicable interval wins; mandatory platform presentations bypass all limits.
     pub inactive_frame_interval: Option<Duration>,
 
+    /// BUBBLE: plafonds du joueur au démarrage, modifiables via
+    /// [`Window::set_frame_rate_limits`]. S'ils sont définis, ils remplacent
+    /// [`Self::inactive_frame_interval`].
+    pub frame_rate_limits: Option<crate::FrameRateLimits>,
+
     /// The minimum frame interval while the platform reports Low Power Mode.
     ///
     /// Defaults to approximately 30 fps. Set to `None` to disable this limit.
@@ -2925,6 +2964,10 @@ pub struct WindowOptions {
 #[allow(missing_docs)]
 pub struct WindowParams {
     pub bounds: Bounds<Pixels>,
+
+    // BUBBLE: Windows choisit la cible du renderer avant de créer la fenêtre native.
+    #[cfg(windows)]
+    pub window_background: WindowBackgroundAppearance,
 
     /// The titlebar configuration of the window
     #[cfg_attr(feature = "wayland", allow(dead_code))]
@@ -3032,6 +3075,7 @@ impl Default for WindowOptions {
             is_movable: true,
             app_owns_titlebar_drag: false,
             inactive_frame_interval: Some(Duration::from_micros(33_333)),
+            frame_rate_limits: None,
             low_power_frame_interval: Some(Duration::from_micros(33_333)),
             thermal_frame_interval: Some(Duration::from_micros(16_667)),
             is_resizable: true,
@@ -3291,11 +3335,11 @@ pub enum CursorStyle {
     ResizeUpDown,
 
     /// A resize cursor directing up-left and down-right
-    /// corresponds to the CSS cursor value `nesw-resize`
+    /// corresponds to the CSS cursor value `nwse-resize`
     ResizeUpLeftDownRight,
 
     /// A resize cursor directing up-right and down-left
-    /// corresponds to the CSS cursor value `nwse-resize`
+    /// corresponds to the CSS cursor value `nesw-resize`
     ResizeUpRightDownLeft,
 
     /// A cursor indicating that the item/column can be resized horizontally.
@@ -3325,6 +3369,49 @@ pub enum CursorStyle {
     /// A cursor indicating that the operation will result in a context menu
     /// corresponds to the CSS cursor value `context-menu`
     ContextualMenu,
+
+    // BUBBLE: curseurs CSS employés par le client TS.
+    /// Déplacement dans les deux axes.
+    Move,
+    /// Aide contextuelle.
+    Help,
+    /// Opération en cours.
+    Wait,
+    /// Sélection d'une cellule.
+    Cell,
+    /// Agrandissement.
+    ZoomIn,
+}
+
+impl CursorStyle {
+    /// Mot-clé transmis au navigateur et relevé par le banc de parité.
+    // BUBBLE: relever le style GPUI choisi, y compris pour les scènes capturées hors écran.
+    pub const fn css_keyword(self) -> &'static str {
+        match self {
+            Self::Arrow => "default",
+            Self::IBeam => "text",
+            Self::Crosshair => "crosshair",
+            Self::ClosedHand => "grabbing",
+            Self::OpenHand => "grab",
+            Self::PointingHand => "pointer",
+            Self::ResizeLeft | Self::ResizeRight | Self::ResizeLeftRight => "ew-resize",
+            Self::ResizeUp | Self::ResizeDown | Self::ResizeUpDown => "ns-resize",
+            Self::ResizeUpLeftDownRight => "nwse-resize",
+            Self::ResizeUpRightDownLeft => "nesw-resize",
+            Self::ResizeColumn => "col-resize",
+            Self::ResizeRow => "row-resize",
+            Self::IBeamCursorForVerticalLayout => "vertical-text",
+            Self::OperationNotAllowed => "not-allowed",
+            Self::DragLink => "alias",
+            Self::DragCopy => "copy",
+            Self::ContextualMenu => "context-menu",
+            Self::Move => "move",
+            Self::Help => "help",
+            Self::Wait => "wait",
+            Self::Cell => "cell",
+            Self::ZoomIn => "zoom-in",
+        }
+    }
 }
 
 /// A clipboard item that should be copied to the clipboard

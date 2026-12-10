@@ -135,6 +135,32 @@ fn read_transformation(cursor: ptr<function, InstanceCursor>) -> TransformationM
     );
 }
 
+// BUBBLE: table des clips arrondis hérités (`Scene::rounded_clips`), dans le groupe des
+// globales. WebGL2 n'a pas de tampon de stockage : un tableau uniforme de
+// `WEBGL_ROUNDED_CLIPS` entrées (12 288 octets, sous les 16 Kio garantis), que le renderer
+// remplit du début de la table. Un parent a toujours un indice plus petit que son enfant : une
+// entrée lue ici a toute sa chaîne ici. La scène ne dépasse pas ce tableau
+// (`set_rounded_clip_capacity`, posé par le renderer) ; le test de borne de
+// `load_rounded_clip` ne garde que la lecture.
+const WEBGL_ROUNDED_CLIPS: u32 = 256u;
+// BUBBLE: même disposition de 48 octets par entrée. Un tableau de structs std140 fait
+// générer à ANGLE une seconde table de 256 structs, construite champ par champ en HLSL.
+// FXC passe alors plus d'une minute par lien. Les vecteurs restent dans le cbuffer.
+@group(0) @binding(2) var<uniform> rounded_clips: array<vec4<u32>, WEBGL_ROUNDED_CLIPS * 3u>;
+
+fn load_rounded_clip(index: u32) -> RoundedClip {
+    if (index >= WEBGL_ROUNDED_CLIPS) {
+        return RoundedClip(vec4<f32>(0.0), vec4<f32>(0.0), 0u, 0u, 0u, 0u);
+    }
+    let first = index * 3u;
+    return RoundedClip(
+        bitcast<vec4<f32>>(rounded_clips[first]),
+        bitcast<vec4<f32>>(rounded_clips[first + 1u]),
+        rounded_clips[first + 2u].x,
+        0u, 0u, 0u,
+    );
+}
+
 fn load_quad(instance_id: u32) -> Quad {
     // Keep this fixed-layout decoder explicit. Some WebGL shader compilers fail
     // to optimize the cursor's branches and dynamic vector indexing for quads.
@@ -221,9 +247,9 @@ fn load_path_tile(instance_id: u32) -> PathTile {
     );
 }
 
-// Tiles index this frame's paint and curve arrays, which start at the bases in `globals`.
+// BUBBLE: tiles hold absolute record indices of their paint and curves (`write_path_tiles`).
 fn load_path_curve(index: u32) -> PathCurve {
-    var cursor = instance_cursor((globals.path_curve_base + index) * 10u);
+    var cursor = instance_cursor(index * 10u);
     return PathCurve(
         read_vec2_f32(&cursor),
         read_vec2_f32(&cursor),
@@ -235,7 +261,7 @@ fn load_path_curve(index: u32) -> PathCurve {
 }
 
 fn load_path_paint(index: u32) -> PathPaint {
-    var cursor = instance_cursor((globals.path_paint_base + index) * 28u);
+    var cursor = instance_cursor(index * 28u);
     return PathPaint(
         read_bounds(&cursor),
         read_bounds(&cursor),
@@ -282,5 +308,58 @@ fn load_poly_sprite(instance_id: u32) -> PolychromeSprite {
         read_bounds(&cursor),
         read_bounds(&cursor),
         read_corners(&cursor),
+    );
+}
+
+// BUBBLE: images teintées ou transformées, 40 mots (dix texels) par instance. Décodeur fixe
+// comme `load_quad`, de même taille : le curseur, sur un enregistrement de cette taille, gêne
+// certains compilateurs WebGL. Le mot `n` est la composante `n % 4` du texel `n / 4`, dans
+// l'ordre des champs de `PolychromeEffectSprite` (positions vérifiées côté stockage par
+// `storage_effect_sprite_layout_matches_rust`).
+fn load_poly_effect_sprite(instance_id: u32) -> PolychromeEffectSprite {
+    let first_texel_index = instance_id * 10u;
+    let width = textureDimensions(t_instances).x;
+    let texel0 = fetch_instance_texel(first_texel_index, width);
+    let texel1 = fetch_instance_texel(first_texel_index + 1u, width);
+    let texel2 = fetch_instance_texel(first_texel_index + 2u, width);
+    let texel5 = fetch_instance_texel(first_texel_index + 5u, width);
+    let texel6 = fetch_instance_texel(first_texel_index + 6u, width);
+    let texel7 = fetch_instance_texel(first_texel_index + 7u, width);
+    let texel8 = fetch_instance_texel(first_texel_index + 8u, width);
+    let values0 = bitcast<vec4<f32>>(texel0);
+    let values2 = bitcast<vec4<f32>>(texel2);
+    let values3 = bitcast<vec4<f32>>(fetch_instance_texel(first_texel_index + 3u, width));
+    let values4 = bitcast<vec4<f32>>(fetch_instance_texel(first_texel_index + 4u, width));
+    let values5 = bitcast<vec4<f32>>(texel5);
+    let values8 = bitcast<vec4<f32>>(texel8);
+    let values9 = bitcast<vec4<f32>>(fetch_instance_texel(first_texel_index + 9u, width));
+
+    return PolychromeEffectSprite(
+        texel0.x,
+        values0.y,
+        AtlasTextureId(texel0.z, texel0.w),
+        texel1.x,
+        texel1.y,
+        AtlasBounds(
+            bitcast<vec2<i32>>(texel1.zw),
+            bitcast<vec2<i32>>(texel2.xy),
+        ),
+        Bounds(values2.zw, values3.xy),
+        Bounds(values3.zw, values4.xy),
+        Corners(values4.z, values4.w, values5.x, values5.y),
+        ColorStage(
+            ColorMatrixRow(texel5.z, texel5.w),
+            ColorMatrixRow(texel6.x, texel6.y),
+            ColorMatrixRow(texel6.z, texel6.w),
+        ),
+        ColorStage(
+            ColorMatrixRow(texel7.x, texel7.y),
+            ColorMatrixRow(texel7.z, texel7.w),
+            ColorMatrixRow(texel8.x, texel8.y),
+        ),
+        TransformationMatrix(
+            mat2x2<f32>(values8.zw, values9.xy),
+            values9.zw,
+        ),
     );
 }

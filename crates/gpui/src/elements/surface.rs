@@ -14,6 +14,13 @@ pub enum SurfaceSource {
     /// A CoreVideo image buffer
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     Surface(CFRetained<CVPixelBuffer>),
+    /// BUBBLE: une texture du moteur de jeu, de cette taille en pixels.
+    ExternalTexture {
+        /// La texture, enregistrée auprès du moteur de rendu.
+        texture: crate::ExternalTextureId,
+        /// Sa taille en pixels, pour `object_fit`.
+        size: crate::Size<crate::DevicePixels>,
+    },
 }
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -30,8 +37,7 @@ pub struct Surface {
     style: StyleRefinement,
 }
 
-/// Create a new surface element.
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+/// Create a new surface element. BUBBLE: sur toutes les cibles (textures du moteur de jeu).
 pub fn surface(source: impl Into<SurfaceSource>) -> Surface {
     Surface {
         source: source.into(),
@@ -88,17 +94,9 @@ impl Element for Surface {
         &mut self,
         _global_id: Option<&GlobalElementId>,
         _inspector_id: Option<&InspectorElementId>,
-        #[cfg_attr(
-            not(any(target_os = "macos", target_os = "ios")),
-            allow(unused_variables)
-        )]
         bounds: Bounds<Pixels>,
         _: &mut Self::RequestLayoutState,
         _: &mut Self::PrepaintState,
-        #[cfg_attr(
-            not(any(target_os = "macos", target_os = "ios")),
-            allow(unused_variables)
-        )]
         window: &mut Window,
         _: &mut App,
     ) {
@@ -113,8 +111,13 @@ impl Element for Surface {
                 // TODO: Add support for corner_radii
                 window.paint_surface(new_bounds, surface.clone());
             }
-            #[allow(unreachable_patterns)]
-            _ => {}
+            SurfaceSource::ExternalTexture { texture, size } => {
+                let texture_bounds = self.object_fit.get_bounds(bounds, *size);
+                let mut style = Style::default();
+                style.refine(&self.style);
+                let corner_radii = style.corner_radii.to_pixels(window.rem_size());
+                window.paint_external_texture(bounds, texture_bounds, corner_radii, *texture);
+            }
         }
     }
 }

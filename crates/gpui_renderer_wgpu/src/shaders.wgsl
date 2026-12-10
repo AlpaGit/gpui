@@ -103,8 +103,6 @@ struct GammaParams {
 const M_PI_F: f32 = 3.1415926;
 const GRAYSCALE_FACTORS: vec3<f32> = vec3<f32>(0.2126, 0.7152, 0.0722);
 
-const SIMPLE_PRIMITIVE_FLAG: u32 = 0x80000000u;
-
 struct Bounds {
     origin: vec2<f32>,
     size: vec2<f32>,
@@ -142,7 +140,7 @@ struct Background {
     // 2u is PatternSlash
     // 3u is Checkerboard
     tag: u32,
-    // 0u is sRGB color
+    // 0u is sRGB linear color
     // 1u is Oklab color
     color_space: u32,
     solid: Hsla,
@@ -199,6 +197,11 @@ fn distance_from_clip_rect_impl(position: vec2<f32>, clip_bounds: Bounds) -> vec
     let tl = position - clip_bounds.origin;
     let br = clip_bounds.origin + clip_bounds.size - position;
     return vec4<f32>(tl.x, br.x, tl.y, br.y);
+}
+
+fn distance_from_clip_rect(unit_vertex: vec2<f32>, bounds: Bounds, clip_bounds: Bounds) -> vec4<f32> {
+    let position = unit_vertex * vec2<f32>(bounds.size) + bounds.origin;
+    return distance_from_clip_rect_impl(position, clip_bounds);
 }
 
 fn distance_from_clip_rect_transformed(unit_vertex: vec2<f32>, bounds: Bounds, clip_bounds: Bounds, transform: TransformationMatrix) -> vec4<f32> {
@@ -330,8 +333,29 @@ fn oklab_to_linear_srgb(color: vec4<f32>) -> vec4<f32> {
 
 fn over(below: vec4<f32>, above: vec4<f32>) -> vec4<f32> {
     let alpha = above.a + below.a * (1.0 - above.a);
-    let premultiplied = above.rgb * above.a + below.rgb * below.a * (1.0 - above.a);
-    return vec4<f32>(premultiplied / select(alpha, 1.0, alpha == 0.0), alpha);
+    let color = (above.rgb * above.a + below.rgb * below.a * (1.0 - above.a)) / alpha;
+    return vec4<f32>(color, alpha);
+}
+
+// A standard gaussian function, used for weighting samples
+fn gaussian(x: f32, sigma: f32) -> f32{
+    return exp(-(x * x) / (2.0 * sigma * sigma)) / (sqrt(2.0 * M_PI_F) * sigma);
+}
+
+// This approximates the error function, needed for the gaussian integral
+fn erf(v: vec2<f32>) -> vec2<f32> {
+    let s = sign(v);
+    let a = abs(v);
+    let r1 = 1.0 + (0.278393 + (0.230389 + (0.000972 + 0.078108 * a) * a) * a) * a;
+    let r2 = r1 * r1;
+    return s - s / (r2 * r2);
+}
+
+fn blur_along_x(x: f32, y: f32, sigma: f32, corner: f32, half_size: vec2<f32>) -> f32 {
+  let delta = min(half_size.y - corner - abs(y), 0.0);
+  let curved = half_size.x - corner + sqrt(max(0.0, corner * corner - delta * delta));
+  let integral = 0.5 + 0.5 * erf((x + vec2<f32>(-curved, curved)) * (sqrt(0.5) / sigma));
+  return integral.y - integral.x;
 }
 
 // Selects corner radius based on quadrant.
@@ -391,7 +415,182 @@ fn blend_color(color: vec4<f32>, alpha_factor: f32) -> vec4<f32> {
     return vec4<f32>(color.rgb * multiplier, alpha);
 }
 
+// --- rounded clips --- //
+// BUBBLE: découpe arrondie héritée. Un conteneur à coins arrondis qui découpe ses descendants
+// (`overflow: hidden` et `border-radius`) inscrit sa forme dans la table de la scène
+// (`Scene::rounded_clips`, `Window::with_rounded_content_mask`) ; chaque primitive qu'un de ses
+// coins peut couper porte son indice, et son fragment multiplie sa couverture par celle de la
+// forme, puis de son parent, jusqu'à `MAX_ROUNDED_CLIP_DEPTH`. Le rectangle reste au
+// `content_mask` de la primitive : la forme ne compte que dans ses carrés de coin, où sa
+// distance est celle de `quad_sdf`, pour qu'aucun pixel ne bouge le long des bords droits.
+// La table se lit par `load_rounded_clip` : tampon de stockage (`shaders_storage.wgsl`) ou
+// tableau uniforme borné (`shaders_webgl.wgsl`).
 
+// Mêmes 48 octets que `RoundedClip` de `gpui/src/scene.rs`.
+struct RoundedClip {
+    // Origine puis taille de la boîte, en pixels de l'appareil.
+    bounds: vec4<f32>,
+    // Rayons : haut gauche, haut droit, bas droit, bas gauche.
+    corner_radii: vec4<f32>,
+    // Conteneur arrondi qui contient celui-ci ; 0 : aucun.
+    parent: u32,
+    pad0: u32,
+    pad1: u32,
+    pad2: u32,
+}
+
+// Égal à `MAX_ROUNDED_CLIP_DEPTH` de `gpui/src/scene.rs`.
+const MAX_ROUNDED_CLIP_DEPTH: u32 = 4u;
+
+// Couverture du fragment par les clips arrondis hérités, de l'indice `first` (0 : aucun) à ses
+// ancêtres : 1 hors des carrés de coin, bord de l'arc anticrénelé sur un pixel.
+fn rounded_clip_coverage(position: vec2<f32>, first: u32) -> f32 {
+    var coverage = 1.0;
+    var index = first;
+    for (var depth = 0u; depth < MAX_ROUNDED_CLIP_DEPTH && index != 0u; depth += 1u) {
+        let clip = load_rounded_clip(index);
+        let half_size = 0.5 * clip.bounds.zw;
+        let center_to_point = position - clip.bounds.xy - half_size;
+        // Rayon du coin le plus proche, comme `pick_corner_radius`.
+        let side = select(clip.corner_radii.xw, clip.corner_radii.yz, center_to_point.x >= 0.0);
+        let radius = select(side.x, side.y, center_to_point.y >= 0.0);
+        let corner_center_to_point = abs(center_to_point) - half_size + vec2<f32>(radius);
+        if (radius > 0.0 && corner_center_to_point.x > 0.0 && corner_center_to_point.y > 0.0) {
+            coverage *= saturate(0.5 - (length(corner_center_to_point) - radius));
+        }
+        index = clip.parent;
+    }
+    return coverage;
+}
+
+// Applique une couverture à une couleur déjà passée par `blend_color`.
+fn apply_coverage(color: vec4<f32>, coverage: f32) -> vec4<f32> {
+    let multiplier = select(1.0, coverage, globals.premultiplied_alpha != 0u);
+    return vec4<f32>(color.rgb * multiplier, color.a * coverage);
+}
+
+
+struct GradientColor {
+    solid: vec4<f32>,
+    color0: vec4<f32>,
+    color1: vec4<f32>,
+}
+
+fn prepare_gradient_color(tag: u32, color_space: u32,
+    solid: Hsla, colors: array<LinearColorStop, 2>) -> GradientColor {
+    var result = GradientColor();
+
+    if (tag == 0u || tag == 2u || tag == 3u) {
+        result.solid = hsla_to_rgba(solid);
+    } else if (tag == 1u) {
+        // The hsla_to_rgba is returns a linear sRGB color
+        result.color0 = hsla_to_rgba(colors[0].color);
+        result.color1 = hsla_to_rgba(colors[1].color);
+
+        // Prepare color space in vertex for avoid conversion
+        // in fragment shader for performance reasons
+        if (color_space == 0u) {
+            // sRGB
+            result.color0 = linear_to_srgba(result.color0);
+            result.color1 = linear_to_srgba(result.color1);
+        } else if (color_space == 1u) {
+            // Oklab
+            result.color0 = linear_srgb_to_oklab(result.color0);
+            result.color1 = linear_srgb_to_oklab(result.color1);
+        }
+    }
+
+    return result;
+}
+
+fn gradient_color(background: Background, position: vec2<f32>, bounds: Bounds,
+    solid_color: vec4<f32>, color0: vec4<f32>, color1: vec4<f32>) -> vec4<f32> {
+    var background_color = vec4<f32>(0.0);
+
+    switch (background.tag) {
+        default: {
+            return solid_color;
+        }
+        case 1u: {
+            // Linear gradient background.
+            // -90 degrees to match the CSS gradient angle.
+            let angle = background.gradient_angle_or_pattern_height;
+            let radians = (angle % 360.0 - 90.0) * M_PI_F / 180.0;
+            var direction = vec2<f32>(cos(radians), sin(radians));
+            let stop0_percentage = background.colors[0].percentage;
+            let stop1_percentage = background.colors[1].percentage;
+
+            // Expand the short side to be the same as the long side
+            if (bounds.size.x > bounds.size.y) {
+                direction.y *= bounds.size.y / bounds.size.x;
+            } else {
+                direction.x *= bounds.size.x / bounds.size.y;
+            }
+
+            // Get the t value for the linear gradient with the color stop percentages.
+            let half_size = bounds.size / 2.0;
+            let center = bounds.origin + half_size;
+            let center_to_point = position - center;
+            var t = dot(center_to_point, direction) / length(direction);
+            // Check the direct to determine the use x or y
+            if (abs(direction.x) > abs(direction.y)) {
+                t = (t + half_size.x) / bounds.size.x;
+            } else {
+                t = (t + half_size.y) / bounds.size.y;
+            }
+
+            // Adjust t based on the stop percentages
+            t = (t - stop0_percentage) / (stop1_percentage - stop0_percentage);
+            t = clamp(t, 0.0, 1.0);
+
+            switch (background.color_space) {
+                default: {
+                    background_color = srgba_to_linear(mix(color0, color1, t));
+                }
+                case 1u: {
+                    let oklab_color = mix(color0, color1, t);
+                    background_color = oklab_to_linear_srgb(oklab_color);
+                }
+            }
+        }
+        case 2u: {
+            // pattern slash
+            let gradient_angle_or_pattern_height = background.gradient_angle_or_pattern_height;
+            let pattern_width = (gradient_angle_or_pattern_height / 65535.0f) / 255.0f;
+            let pattern_interval = (gradient_angle_or_pattern_height % 65535.0f) / 255.0f;
+            let pattern_height = pattern_width + pattern_interval;
+            let stripe_angle = M_PI_F / 4.0;
+            let pattern_period = pattern_height * sin(stripe_angle);
+            let rotation = mat2x2<f32>(
+                cos(stripe_angle), -sin(stripe_angle),
+                sin(stripe_angle), cos(stripe_angle)
+            );
+            let relative_position = position - bounds.origin;
+            let rotated_point = rotation * relative_position;
+            let pattern = rotated_point.x % pattern_period;
+            let distance = min(pattern, pattern_period - pattern) - pattern_period * (pattern_width / pattern_height) /  2.0f;
+            background_color = solid_color;
+            background_color.a *= saturate(0.5 - distance);
+        }
+        case 3u: {
+            // checkerboard
+            let size = background.gradient_angle_or_pattern_height;
+            let relative_position = position - bounds.origin;
+
+            let x_index = floor(relative_position.x / size);
+            let y_index = floor(relative_position.y / size);
+            let should_be_colored = (x_index + y_index) % 2.0;
+
+            background_color = solid_color;
+            background_color.a *= saturate(should_be_colored);
+        }
+    }
+
+    return background_color;
+}
+
+// Background shading of path tiles (`fs_path_tile`), as upstream. Quads keep
+// `prepare_gradient_color` and `gradient_color`.
 struct PreparedBackground {
     color0: vec4<f32>,
     color1: vec4<f32>,
@@ -527,84 +726,80 @@ struct Quad {
     border_widths: Edges,
 }
 
-fn has_rounded_corners(corner_radii: Corners) -> bool {
-    return corner_radii.top_left != 0.0
-        || corner_radii.top_right != 0.0
-        || corner_radii.bottom_right != 0.0
-        || corner_radii.bottom_left != 0.0;
-}
-
-fn has_border(border_widths: Edges) -> bool {
-    return border_widths.top != 0.0
-        || border_widths.right != 0.0
-        || border_widths.bottom != 0.0
-        || border_widths.left != 0.0;
-}
-
-fn is_shaped(quad: Quad) -> bool {
-    return has_rounded_corners(quad.corner_radii) || has_border(quad.border_widths);
-}
-
-const CULLED_POSITION: vec4<f32> = vec4<f32>(0.0, 0.0, 0.0, 1.0);
-
-fn quad_depth(quad_id: u32) -> f32 {
-    return saturate(f32(quad_id + 1u) * globals.depth_scale);
-}
-
-// Opaque rectangles are drawn by the opaque pass instead of the quad pass.
-fn is_opaque_rectangle(quad: Quad) -> bool {
-    return quad.background.tag == 0u
-        && quad.background.solid.a >= 1.0
-        && !has_rounded_corners(quad.corner_radii)
-        && !has_border(quad.border_widths);
-}
-
 struct QuadVarying {
     @builtin(position) position: vec4<f32>,
     @location(0) @interpolate(flat) border_color: vec4<f32>,
     @location(1) @interpolate(flat) quad_id: u32,
-    // Inter-stage values can't be structs, so `PreparedBackground` is flattened.
-    @location(2) @interpolate(flat) background_color0: vec4<f32>,
-    @location(3) @interpolate(flat) background_color1: vec4<f32>,
-    @location(4) @interpolate(flat) background_tag: u32,
+    // TODO: use `clip_distance` once Naga supports it
+    @location(2) clip_distances: vec4<f32>,
+    @location(3) @interpolate(flat) background_solid: vec4<f32>,
+    @location(4) @interpolate(flat) background_color0: vec4<f32>,
+    @location(5) @interpolate(flat) background_color1: vec4<f32>,
+    // BUBBLE: clip arrondi hérité.
+    @location(6) @interpolate(flat) rounded_clip: u32,
 }
 
 @vertex
 fn vs_quad(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) instance_id: u32) -> QuadVarying {
+    let unit_vertex = vec2<f32>(f32(vertex_id & 1u), 0.5 * f32(vertex_id & 2u));
     let quad = load_quad(instance_id);
 
     var out = QuadVarying();
-    if (is_opaque_rectangle(quad)) {
-        out.position = CULLED_POSITION;
-        return out;
-    }
+    out.position = to_device_position(unit_vertex, quad.bounds);
 
-    let unit_vertex = vec2<f32>(f32(vertex_id & 1u), 0.5 * f32(vertex_id & 2u));
-    let clipped = clip_to_mask(unit_vertex, quad.bounds, quad.content_mask);
-    out.position = to_device_position_impl(clipped.position);
-    out.position.z = quad_depth(instance_id);
-
+    let gradient = prepare_gradient_color(
+        quad.background.tag,
+        quad.background.color_space,
+        quad.background.solid,
+        quad.background.colors
+    );
+    out.background_solid = gradient.solid;
+    out.background_color0 = gradient.color0;
+    out.background_color1 = gradient.color1;
     out.border_color = hsla_to_rgba(quad.border_color);
-    let simple = !is_shaped(quad) && quad.background.tag == 0u;
-    out.quad_id = instance_id | select(0u, SIMPLE_PRIMITIVE_FLAG, simple);
-    let background = prepare_background(quad.background);
-    out.background_color0 = background.color0;
-    out.background_color1 = background.color1;
-    out.background_tag = background.tag;
+    out.quad_id = instance_id;
+    // BUBBLE: l'indice du clip arrondi hérité est rangé dans le mot de bourrage du fond, que
+    // rien d'autre ne lit (`Quad::rounded_clip` de `gpui/src/scene.rs`).
+    out.rounded_clip = quad.background.pad;
+    out.clip_distances = distance_from_clip_rect(unit_vertex, quad.bounds, quad.content_mask);
     return out;
 }
 
+// BUBBLE: la couleur du quad est celle de l'amont (`quad_color`, son corps inchangé) ; le point
+// d'entrée y applique le clip arrondi hérité.
 @fragment
 fn fs_quad(input: QuadVarying) -> @location(0) vec4<f32> {
-    if ((input.quad_id & SIMPLE_PRIMITIVE_FLAG) != 0u) {
-        return blend_color(input.background_color0, 1.0);
+    let color = quad_color(input);
+    if (input.rounded_clip == 0u) {
+        return color;
+    }
+    return apply_coverage(color, rounded_clip_coverage(input.position.xy, input.rounded_clip));
+}
+
+fn quad_color(input: QuadVarying) -> vec4<f32> {
+    // Alpha clip first, since we don't have `clip_distance`.
+    if (any(input.clip_distances < vec4<f32>(0.0))) {
+        return vec4<f32>(0.0);
     }
 
     let quad = load_quad(input.quad_id);
-    let prepared = PreparedBackground(input.background_color0, input.background_color1,
-        input.background_tag);
-    let background = background_color(prepared, quad.background, quad.bounds, input.position.xy);
-    let unrounded = !has_rounded_corners(quad.corner_radii);
+
+    let background_color = gradient_color(quad.background, input.position.xy, quad.bounds,
+        input.background_solid, input.background_color0, input.background_color1);
+
+    let unrounded = quad.corner_radii.top_left == 0.0 &&
+        quad.corner_radii.bottom_left == 0.0 &&
+        quad.corner_radii.top_right == 0.0 &&
+        quad.corner_radii.bottom_right == 0.0;
+
+    // Fast path when the quad is not rounded and doesn't have any border
+    if (quad.border_widths.top == 0.0 &&
+            quad.border_widths.left == 0.0 &&
+            quad.border_widths.right == 0.0 &&
+            quad.border_widths.bottom == 0.0 &&
+            unrounded) {
+        return blend_color(background_color, 1.0);
+    }
 
     let size = quad.bounds.size;
     let half_size = size / 2.0;
@@ -669,7 +864,7 @@ fn fs_quad(input: QuadVarying) -> @location(0) vec4<f32> {
     // However, that might negatively impact performance in the case of
     // reasonable sizes for rounded corners.
     if (is_within_inner_straight_border && !is_near_rounded_corner) {
-        return blend_color(background, 1.0);
+        return blend_color(background_color, 1.0);
     }
 
     // Signed distance of the point to the outside edge of the quad's border. It
@@ -703,7 +898,7 @@ fn fs_quad(input: QuadVarying) -> @location(0) vec4<f32> {
     // Negative when inside the border
     let border_sdf = max(inner_sdf, outer_sdf);
 
-    var color = background;
+    var color = background_color;
     if (border_sdf < antialias_threshold) {
         var border_color = input.border_color;
 
@@ -901,8 +1096,11 @@ fn fs_quad(input: QuadVarying) -> @location(0) vec4<f32> {
             }
         }
 
-        border_color.a *= saturate(antialias_threshold - inner_sdf);
-        color = over(background, border_color);
+        // Blend the border on top of the background and then linearly interpolate
+        // between the two as we slide inside the background.
+        let blended_border = over(background_color, border_color);
+        color = mix(background_color, blended_border,
+                    saturate(antialias_threshold - inner_sdf));
     }
 
     return blend_color(color, saturate(antialias_threshold - outer_sdf));
@@ -961,37 +1159,6 @@ fn fmod(a: f32, b: f32) -> f32 {
     return a - b * trunc(a / b);
 }
 
-// --- opaque quads --- //
-
-struct OpaqueQuadVarying {
-    @builtin(position) position: vec4<f32>,
-    @location(0) @interpolate(flat) color: vec4<f32>,
-}
-
-@vertex
-fn vs_opaque_quad(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) instance_id: u32) -> OpaqueQuadVarying {
-    let quad_id = globals.quad_count - 1u - instance_id;
-    let quad = load_quad(quad_id);
-
-    var out = OpaqueQuadVarying();
-    if (!is_opaque_rectangle(quad)) {
-        out.position = CULLED_POSITION;
-        return out;
-    }
-
-    let unit_vertex = vec2<f32>(f32(vertex_id & 1u), 0.5 * f32(vertex_id & 2u));
-    let clipped = clip_to_mask(unit_vertex, quad.bounds, quad.content_mask);
-    out.position = to_device_position_impl(clipped.position);
-    out.position.z = quad_depth(quad_id);
-    out.color = blend_color(hsla_to_rgba(quad.background.solid), 1.0);
-    return out;
-}
-
-@fragment
-fn fs_opaque_quad(input: OpaqueQuadVarying) -> @location(0) vec4<f32> {
-    return input.color;
-}
-
 // --- shadows --- //
 
 struct Shadow {
@@ -1009,7 +1176,8 @@ struct Shadow {
     shape_corner_radii: Corners,
     // 0 = drop shadow, 1 = inset shadow.
     inset: u32,
-    pad: u32, // align to 8 bytes
+    // BUBBLE: inherited rounded clip, 0: none (in place of upstream's padding).
+    rounded_clip: u32,
 }
 
 struct ShadowVarying {
@@ -1128,7 +1296,8 @@ fn fs_shadow(input: ShadowVarying) -> @location(0) vec4<f32> {
         alpha *= saturate(0.5 - element_distance);
     }
 
-    return blend_color(input.color, alpha);
+    // BUBBLE: inherited rounded clip.
+    return blend_color(input.color, alpha * rounded_clip_coverage(input.position.xy, shadow.rounded_clip));
 }
 
 // --- path tiles --- //
@@ -1308,7 +1477,8 @@ fn fs_path_tile(input: PathTileVarying) -> @location(0) vec4<f32> {
 
 struct Underline {
     order: u32,
-    pad: u32,
+    // BUBBLE: clip arrondi hérité, 0 : aucun (à la place du bourrage de l'amont).
+    rounded_clip: u32,
     bounds: Bounds,
     content_mask: Bounds,
     color: Hsla,
@@ -1321,6 +1491,8 @@ struct UnderlineVarying {
     @builtin(position) position: vec4<f32>,
     @location(0) @interpolate(flat) color: vec4<f32>,
     @location(1) @interpolate(flat) underline_id: u32,
+    //TODO: use `clip_distance` once Naga supports it
+    @location(3) clip_distances: vec4<f32>,
 }
 
 @vertex
@@ -1329,10 +1501,10 @@ fn vs_underline(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) 
     let underline = load_underline(instance_id);
 
     var out = UnderlineVarying();
-    let clipped = clip_to_mask(unit_vertex, underline.bounds, underline.content_mask);
-    out.position = to_device_position_impl(clipped.position);
+    out.position = to_device_position(unit_vertex, underline.bounds);
     out.color = hsla_to_rgba(underline.color);
-    out.underline_id = instance_id | select(0u, SIMPLE_PRIMITIVE_FLAG, underline.wavy == 0u);
+    out.underline_id = instance_id;
+    out.clip_distances = distance_from_clip_rect(unit_vertex, underline.bounds, underline.content_mask);
     return out;
 }
 
@@ -1341,11 +1513,19 @@ fn fs_underline(input: UnderlineVarying) -> @location(0) vec4<f32> {
     const WAVE_FREQUENCY: f32 = 2.0;
     const WAVE_HEIGHT_RATIO: f32 = 0.8;
 
-    if ((input.underline_id & SIMPLE_PRIMITIVE_FLAG) != 0u) {
-        return blend_color(input.color, input.color.a);
+    // Alpha clip first, since we don't have `clip_distance`.
+    if (any(input.clip_distances < vec4<f32>(0.0))) {
+        return vec4<f32>(0.0);
     }
 
     let underline = load_underline(input.underline_id);
+    // BUBBLE: clip arrondi hérité, appliqué aux deux sorties.
+    let clip_coverage = rounded_clip_coverage(input.position.xy, underline.rounded_clip);
+    if (underline.wavy == 0u)
+    {
+        return blend_color(input.color, input.color.a * clip_coverage);
+    }
+
     let half_thickness = underline.thickness * 0.5;
 
     let st = (input.position.xy - underline.bounds.origin) / underline.bounds.size.y - vec2<f32>(0.0, 0.5);
@@ -1359,14 +1539,15 @@ fn fs_underline(input: UnderlineVarying) -> @location(0) vec4<f32> {
     let distance_from_top_border = distance_in_pixels - half_thickness;
     let distance_from_bottom_border = distance_in_pixels + half_thickness;
     let alpha = saturate(0.5 - max(-distance_from_bottom_border, distance_from_top_border));
-    return blend_color(input.color, alpha * input.color.a);
+    return blend_color(input.color, alpha * input.color.a * clip_coverage);
 }
 
 // --- monochrome sprites --- //
 
 struct MonochromeSprite {
     order: u32,
-    pad: u32,
+    // Ignored by the renderer: the sprite's animation in its scene.
+    animation: u32,
     tile: AtlasTile,
     bounds: Bounds,
     content_mask: Bounds,
@@ -1379,7 +1560,12 @@ struct MonoSpriteVarying {
     @builtin(position) position: vec4<f32>,
     @location(0) tile_position: vec2<f32>,
     @location(1) @interpolate(flat) color: vec4<f32>,
+    // BUBBLE: centres des texels de bord de la tuile (minimum en xy, maximum en zw), pour
+    // `fs_mono_sprite`.
+    @location(2) @interpolate(flat) tile_clamp: vec4<f32>,
     @location(3) clip_distances: vec4<f32>,
+    // BUBBLE: clip arrondi hérité.
+    @location(4) @interpolate(flat) rounded_clip: u32,
 }
 
 @vertex
@@ -1391,14 +1577,28 @@ fn vs_mono_sprite(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index
     out.position = to_device_position_transformed(unit_vertex, sprite.bounds, sprite.transformation);
 
     out.tile_position = to_tile_position(unit_vertex, sprite.tile);
+    let atlas_size = vec2<f32>(textureDimensions(t_sprite, 0));
+    let tile_origin = vec2<f32>(sprite.tile.bounds.origin);
+    out.tile_clamp = vec4<f32>(
+        (tile_origin + vec2<f32>(0.5)) / atlas_size,
+        (tile_origin + vec2<f32>(sprite.tile.bounds.size) - vec2<f32>(0.5)) / atlas_size,
+    );
     out.color = hsla_to_rgba(sprite.color);
+    // BUBBLE: the inherited rounded clip is in the tile's padding word (`MonochromeSprite::rounded_clip`).
+    out.rounded_clip = sprite.tile.padding;
     out.clip_distances = distance_from_clip_rect_transformed(unit_vertex, sprite.bounds, sprite.content_mask, sprite.transformation);
     return out;
 }
 
 @fragment
 fn fs_mono_sprite(input: MonoSpriteVarying) -> @location(0) vec4<f32> {
-    let sample = textureSample(t_sprite, s_sprite, input.tile_position).r;
+    // BUBBLE: échantillon gardé sur les centres des texels de la tuile, comme `fs_poly_sprite`.
+    // L'atlas n'a pas de marge entre ses tuiles : un glyphe étiré par
+    // `Window::paint_glyph_scaled` (redimensionnement de la fenêtre) mêlait à son bord les
+    // texels du glyphe voisin, des points qui clignotaient d'une frame à l'autre. Sans effet
+    // sur un glyphe dessiné au pixel près.
+    let position = clamp(input.tile_position, input.tile_clamp.xy, input.tile_clamp.zw);
+    let sample = textureSample(t_sprite, s_sprite, position).r;
     let alpha_corrected = apply_contrast_and_gamma_correction(sample, input.color.rgb, gamma_params.grayscale_enhanced_contrast, gamma_params.gamma_ratios);
 
     // Alpha clip after using the derivatives.
@@ -1406,14 +1606,16 @@ fn fs_mono_sprite(input: MonoSpriteVarying) -> @location(0) vec4<f32> {
         return vec4<f32>(0.0);
     }
 
-    return blend_color(input.color, alpha_corrected);
+    // BUBBLE: clip arrondi hérité.
+    return blend_color(input.color, alpha_corrected * rounded_clip_coverage(input.position.xy, input.rounded_clip));
 }
 
 // --- polychrome sprites --- //
 
 struct PolychromeSprite {
     order: u32,
-    pad: u32,
+    // BUBBLE: clip arrondi hérité, 0 : aucun (à la place du bourrage de l'amont).
+    rounded_clip: u32,
     tile: AtlasTile,
     grayscale: u32,
     opacity: f32,
@@ -1427,7 +1629,7 @@ struct PolySpriteVarying {
     @builtin(position) position: vec4<f32>,
     @location(0) tile_position: vec2<f32>,
     @location(1) @interpolate(flat) sprite_id: u32,
-    @location(2) @interpolate(flat) opacity: f32,
+    @location(3) clip_distances: vec4<f32>,
 }
 
 @vertex
@@ -1436,28 +1638,240 @@ fn vs_poly_sprite(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index
     let sprite = load_poly_sprite(instance_id);
 
     var out = PolySpriteVarying();
-    let clipped = clip_to_mask(unit_vertex, sprite.bounds, sprite.content_mask);
-    out.position = to_device_position_impl(clipped.position);
-    out.tile_position = to_tile_position(clipped.unit_vertex, sprite.tile);
-    let simple = !has_rounded_corners(sprite.corner_radii) && sprite.grayscale == 0u;
-    out.sprite_id = instance_id | select(0u, SIMPLE_PRIMITIVE_FLAG, simple);
-    out.opacity = sprite.opacity;
+    out.position = to_device_position(unit_vertex, sprite.bounds);
+    out.tile_position = to_tile_position(unit_vertex, sprite.tile);
+    out.sprite_id = instance_id;
+    out.clip_distances = distance_from_clip_rect(unit_vertex, sprite.bounds, sprite.content_mask);
     return out;
 }
 
 @fragment
 fn fs_poly_sprite(input: PolySpriteVarying) -> @location(0) vec4<f32> {
-    var color = textureSample(t_sprite, s_sprite, input.tile_position);
-    if ((input.sprite_id & SIMPLE_PRIMITIVE_FLAG) != 0u) {
-        return blend_color(color, input.opacity);
+    let sprite = load_poly_sprite(input.sprite_id);
+    // BUBBLE: échantillon gardé sur les centres des texels de la tuile. L'atlas n'a pas de marge
+    // entre ses tuiles : une image agrandie (dégradé de `bubble-ui` rendu en peu de texels) ou
+    // posée à cheval sur un pixel mêlait au bord les texels de sa voisine. Sans effet sur une
+    // image dessinée au pixel près.
+    let atlas_size = vec2<f32>(textureDimensions(t_sprite, 0));
+    let tile_origin = vec2<f32>(sprite.tile.bounds.origin);
+    let tile_min = (tile_origin + vec2<f32>(0.5)) / atlas_size;
+    let tile_max = (tile_origin + vec2<f32>(sprite.tile.bounds.size) - vec2<f32>(0.5)) / atlas_size;
+    let sample = textureSample(t_sprite, s_sprite, clamp(input.tile_position, tile_min, tile_max));
+    // Alpha clip after using the derivatives.
+    if (any(input.clip_distances < vec4<f32>(0.0))) {
+        return vec4<f32>(0.0);
     }
 
-    let sprite = load_poly_sprite(input.sprite_id);
-    if (sprite.grayscale != 0u) {
-        color = vec4<f32>(vec3<f32>(dot(color.rgb, GRAYSCALE_FACTORS)), color.a);
-    }
     let distance = quad_sdf(input.position.xy, sprite.bounds, sprite.corner_radii);
-    return blend_color(color, input.opacity * saturate(0.5 - distance));
+
+    var color = sample;
+    if (sprite.grayscale != 0u) {
+        let grayscale = dot(color.rgb, GRAYSCALE_FACTORS);
+        color = vec4<f32>(vec3<f32>(grayscale), sample.a);
+    }
+    // BUBBLE: clip arrondi hérité.
+    return blend_color(color, sprite.opacity * saturate(0.5 - distance) * rounded_clip_coverage(input.position.xy, sprite.rounded_clip));
+}
+
+// --- polychrome effect sprites --- //
+// BUBBLE: images teintées ou transformées (`ImageEffects`, design system du jeu). Pipeline à
+// part : le sprite polychrome de l'amont garde son shader. Les données de l'instance passent
+// au fragment par des varyings plats, lues une fois par sommet au lieu d'une fois par pixel.
+
+// Une ligne de matrice de couleur, deux valeurs par mot : coefficients rouge et vert, puis
+// coefficient bleu et décalage (`ColorMatrix::packed_rows`).
+struct ColorMatrixRow {
+    red_green: u32,
+    blue_offset: u32,
+}
+
+// Une étape de couleur : lignes rouge, verte et bleue.
+struct ColorStage {
+    red: ColorMatrixRow,
+    green: ColorMatrixRow,
+    blue: ColorMatrixRow,
+}
+
+struct PolychromeEffectSprite {
+    order: u32,
+    opacity: f32,
+    // La tuile de l'atlas, aplatie : le mot de son `padding`, toujours nul, porte le clip
+    // arrondi hérité (0 : aucun).
+    texture_id: AtlasTextureId,
+    tile_id: u32,
+    rounded_clip: u32,
+    tile_bounds: AtlasBounds,
+    bounds: Bounds,
+    content_mask: Bounds,
+    corner_radii: Corners,
+    color_first: ColorStage,
+    color_second: ColorStage,
+    transformation: TransformationMatrix,
+}
+
+struct PolyEffectSpriteVarying {
+    @builtin(position) position: vec4<f32>,
+    // BUBBLE: position dans la tuile, en texels, sans son origine dans l'atlas (`tile_limits`
+    // la porte) : voir `fs_poly_effect_sprite`.
+    @location(0) tile_position: vec2<f32>,
+    // Position avant la transformation, où se mesurent les coins arrondis et les bords.
+    @location(1) local_position: vec2<f32>,
+    // Premier et dernier texels de la tuile : le filtrage ne lit jamais la tuile voisine de
+    // l'atlas quand l'image est agrandie ou tournée.
+    @location(2) @interpolate(flat) tile_limits: vec4<f32>,
+    @location(3) clip_distances: vec4<f32>,
+    @location(4) @interpolate(flat) first_red: vec4<f32>,
+    @location(5) @interpolate(flat) first_green: vec4<f32>,
+    @location(6) @interpolate(flat) first_blue: vec4<f32>,
+    @location(7) @interpolate(flat) second_red: vec4<f32>,
+    @location(8) @interpolate(flat) second_green: vec4<f32>,
+    @location(9) @interpolate(flat) second_blue: vec4<f32>,
+    @location(10) @interpolate(flat) bounds: vec4<f32>,
+    @location(11) @interpolate(flat) corner_radii: vec4<f32>,
+    // Pixels de l'écran par pixel avant transformation, le long de chaque axe de l'image,
+    // puis l'opacité.
+    @location(12) @interpolate(flat) axis_scale_and_opacity: vec3<f32>,
+    // Clip arrondi hérité.
+    @location(13) @interpolate(flat) rounded_clip: u32,
+}
+
+// Deux valeurs en virgule fixe sur 16 bits signés, au pas de 1/2048, la première dans les bits
+// de poids faible. Des décalages plutôt que `unpack2x16float`, qui demande une capacité GPU.
+fn fixed_pair(word: u32) -> vec2<f32> {
+    let low = bitcast<i32>(word << 16u) >> 16u;
+    let high = bitcast<i32>(word) >> 16u;
+    return vec2<f32>(f32(low), f32(high)) / 2048.0;
+}
+
+fn color_row(row: ColorMatrixRow) -> vec4<f32> {
+    return vec4<f32>(fixed_pair(row.red_green), fixed_pair(row.blue_offset));
+}
+
+@vertex
+fn vs_poly_effect_sprite(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) instance_id: u32) -> PolyEffectSpriteVarying {
+    let unit_vertex = vec2<f32>(f32(vertex_id & 1u), 0.5 * f32(vertex_id & 2u));
+    let sprite = load_poly_effect_sprite(instance_id);
+
+    // Le Rust range la matrice par lignes, comme pour les sprites monochromes.
+    let linear = transpose(sprite.transformation.rotation_scale);
+    let translation = sprite.transformation.translation;
+    // Le Rust ne dessine pas une image d'échelle nulle : les divisions sont sûres.
+    let axis_scale = vec2<f32>(length(linear[0]), length(linear[1]));
+    // Sans transformation (couleur seule), le quad est celui de l'amont. Sinon il grandit d'un
+    // pixel de l'écran de chaque côté, le long de chaque axe de l'image, pour que le bord
+    // s'anticrénèle ; un bord resté sur la grille des pixels y reçoit un alpha nul.
+    let identity = linear[0][0] == 1.0 && linear[1][1] == 1.0
+        && linear[0][1] == 0.0 && linear[1][0] == 0.0
+        && translation.x == 0.0 && translation.y == 0.0;
+    let margin = select(vec2<f32>(1.0) / axis_scale, vec2<f32>(0.0), identity);
+    let local = sprite.bounds.origin - margin
+        + unit_vertex * (sprite.bounds.size + 2.0 * margin);
+    let device = linear * local + translation;
+
+    let tile_origin = vec2<f32>(sprite.tile_bounds.origin);
+    let tile_size = vec2<f32>(sprite.tile_bounds.size);
+    let tile_unit = (local - sprite.bounds.origin) / sprite.bounds.size;
+
+    var out = PolyEffectSpriteVarying();
+    out.position = to_device_position_impl(device);
+    out.tile_position = tile_unit * tile_size;
+    out.local_position = local;
+    out.tile_limits = vec4<f32>(
+        tile_origin,
+        max(tile_origin + tile_size - vec2<f32>(1.0), tile_origin),
+    );
+    out.clip_distances = distance_from_clip_rect_impl(device, sprite.content_mask);
+    out.first_red = color_row(sprite.color_first.red);
+    out.first_green = color_row(sprite.color_first.green);
+    out.first_blue = color_row(sprite.color_first.blue);
+    out.second_red = color_row(sprite.color_second.red);
+    out.second_green = color_row(sprite.color_second.green);
+    out.second_blue = color_row(sprite.color_second.blue);
+    out.bounds = vec4<f32>(sprite.bounds.origin, sprite.bounds.size);
+    out.corner_radii = vec4<f32>(
+        sprite.corner_radii.top_left,
+        sprite.corner_radii.top_right,
+        sprite.corner_radii.bottom_right,
+        sprite.corner_radii.bottom_left,
+    );
+    out.axis_scale_and_opacity = vec3<f32>(axis_scale, sprite.opacity);
+    out.rounded_clip = sprite.rounded_clip;
+    return out;
+}
+
+// Texel prémultiplié : le filtrage pondère chaque couleur par son alpha, comme le navigateur,
+// pour qu'un texel transparent n'assombrisse pas le bord d'une image tournée ou agrandie
+// (l'atlas garde l'alpha droit).
+fn premultiplied_texel(coordinate: vec2<i32>) -> vec4<f32> {
+    let texel = textureLoad(t_sprite, coordinate, 0);
+    return vec4<f32>(texel.rgb * texel.a, texel.a);
+}
+
+// Une étape de couleur, bornée à [0, 1] comme un filtre CSS.
+fn color_stage(color: vec3<f32>, red: vec4<f32>, green: vec4<f32>, blue: vec4<f32>) -> vec3<f32> {
+    return saturate(vec3<f32>(
+        dot(red.xyz, color) + red.w,
+        dot(green.xyz, color) + green.w,
+        dot(blue.xyz, color) + blue.w,
+    ));
+}
+
+@fragment
+fn fs_poly_effect_sprite(input: PolyEffectSpriteVarying) -> @location(0) vec4<f32> {
+    if (any(input.clip_distances < vec4<f32>(0.0))) {
+        return vec4<f32>(0.0);
+    }
+
+    // Bilinéaire à la main : prémultiplié, et borné aux texels de la tuile.
+    //
+    // BUBBLE: le point lu ne dépend pas de la place de la tuile dans l'atlas. Interpolé avec
+    // l'origine de la tuile, il gardait une erreur d'arrondi qui suivait cette origine, donc des
+    // poids à peine différents : une image teintée changeait de quelques pixels de 1/255 selon
+    // l'ordre d'arrivée des images dans l'atlas (d'un lancement à l'autre, et après un
+    // redimensionnement de la fenêtre). Le point est interpolé en texels de la tuile et calé au
+    // 1/256 de texel : une image dessinée au pixel près lit son texel seul, poids nul.
+    let position = round((input.tile_position - vec2<f32>(0.5)) * 256.0) / 256.0;
+    let base = floor(position);
+    let weight = position - base;
+    let low = vec2<i32>(input.tile_limits.xy);
+    let high = vec2<i32>(input.tile_limits.zw);
+    let near = clamp(low + vec2<i32>(base), low, high);
+    let far = clamp(low + vec2<i32>(base) + vec2<i32>(1), low, high);
+    let top = mix(
+        premultiplied_texel(near),
+        premultiplied_texel(vec2<i32>(far.x, near.y)),
+        weight.x,
+    );
+    let bottom = mix(
+        premultiplied_texel(vec2<i32>(near.x, far.y)),
+        premultiplied_texel(far),
+        weight.x,
+    );
+    let sample = mix(top, bottom, weight.y);
+
+    // Distance au bord en pixels de l'écran : la forme mesurée dans l'espace de l'image mis à
+    // l'échelle de chaque axe, exacte pour une rotation, un miroir ou une échelle par axe, et
+    // identique à l'amont sans transformation. Les coins prennent l'échelle moyenne, bornée à
+    // la plus petite demi-taille pour qu'une échelle très inégale ne coupe pas la forme.
+    let axis_scale = input.axis_scale_and_opacity.xy;
+    let bounds = Bounds(input.bounds.xy * axis_scale, input.bounds.zw * axis_scale);
+    let corner_radii_scaled = min(
+        input.corner_radii * sqrt(axis_scale.x * axis_scale.y),
+        vec4<f32>(0.5 * min(bounds.size.x, bounds.size.y)),
+    );
+    let corner_radii = Corners(
+        corner_radii_scaled.x,
+        corner_radii_scaled.y,
+        corner_radii_scaled.z,
+        corner_radii_scaled.w,
+    );
+    let distance = quad_sdf(input.local_position * axis_scale, bounds, corner_radii);
+
+    let straight = select(vec3<f32>(0.0), sample.rgb / sample.a, sample.a > 0.0);
+    let first = color_stage(straight, input.first_red, input.first_green, input.first_blue);
+    let color = color_stage(first, input.second_red, input.second_green, input.second_blue);
+    let opacity = input.axis_scale_and_opacity.z;
+    return blend_color(vec4<f32>(color, sample.a), opacity * saturate(0.5 - distance) * rounded_clip_coverage(input.position.xy, input.rounded_clip));
 }
 
 // --- surfaces --- //
@@ -1482,6 +1896,7 @@ const ycbcr_to_RGB = mat4x4<f32>(
 struct SurfaceVarying {
     @builtin(position) position: vec4<f32>,
     @location(0) texture_position: vec2<f32>,
+    @location(3) clip_distances: vec4<f32>,
 }
 
 @vertex
@@ -1489,19 +1904,55 @@ fn vs_surface(@builtin(vertex_index) vertex_id: u32) -> SurfaceVarying {
     let unit_vertex = vec2<f32>(f32(vertex_id & 1u), 0.5 * f32(vertex_id & 2u));
 
     var out = SurfaceVarying();
-    let clipped = clip_to_mask(unit_vertex, surface_locals.bounds, surface_locals.content_mask);
-    out.position = to_device_position_impl(clipped.position);
-    // The whole texture is copied, so sample at the vertex's position within the unclipped bounds.
-    out.texture_position = clipped.unit_vertex;
+    out.position = to_device_position(unit_vertex, surface_locals.bounds);
+    out.texture_position = unit_vertex;
+    out.clip_distances = distance_from_clip_rect(unit_vertex, surface_locals.bounds, surface_locals.content_mask);
     return out;
 }
 
 @fragment
 fn fs_surface(input: SurfaceVarying) -> @location(0) vec4<f32> {
+    // Alpha clip after using the derivatives.
+    if (any(input.clip_distances < vec4<f32>(0.0))) {
+        return vec4<f32>(0.0);
+    }
+
     let y_cb_cr = vec4<f32>(
         textureSampleLevel(t_y, s_surface, input.texture_position, 0.0).r,
         textureSampleLevel(t_cb_cr, s_surface, input.texture_position, 0.0).rg,
         1.0);
 
     return ycbcr_to_RGB * y_cb_cr;
+}
+
+// BUBBLE: --- calques d'opacité --- //
+
+struct OpacityLayerParams {
+    bounds: Bounds,
+    uv_max: vec2<f32>,
+    opacity: f32,
+    pad: f32,
+}
+
+@group(1) @binding(0) var<uniform> opacity_layer_params: OpacityLayerParams;
+
+struct OpacityLayerVarying {
+    @builtin(position) position: vec4<f32>,
+    @location(0) texture_position: vec2<f32>,
+}
+
+@vertex
+fn vs_opacity_layer(@builtin(vertex_index) vertex_id: u32) -> OpacityLayerVarying {
+    let unit_vertex = vec2<f32>(f32(vertex_id & 1u), 0.5 * f32(vertex_id & 2u));
+
+    var out = OpacityLayerVarying();
+    out.position = to_device_position(unit_vertex, opacity_layer_params.bounds);
+    out.texture_position = unit_vertex * opacity_layer_params.uv_max;
+    return out;
+}
+
+@fragment
+fn fs_opacity_layer(input: OpacityLayerVarying) -> @location(0) vec4<f32> {
+    let color = textureSampleLevel(t_sprite, s_sprite, input.texture_position, 0.0);
+    return color * opacity_layer_params.opacity;
 }

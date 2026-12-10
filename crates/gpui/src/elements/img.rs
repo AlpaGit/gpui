@@ -1,9 +1,10 @@
+// BUBBLE: + `ColorMatrix`, `ImageEffects`.
 use crate::{
-    AnyElement, AnyImageCache, App, Asset, AssetLogger, Bounds, DefiniteLength, Element, ElementId,
-    Entity, GlobalElementId, Hitbox, Image, ImageCache, InspectorElementId, InteractiveElement,
-    Interactivity, LayoutId, Length, ObjectFit, Pixels, RenderImage, Resource, SharedString,
-    SharedUri, StyleRefinement, Styled, Task, Window, decode_gif_image, decode_static_image,
-    decode_webp_image, px,
+    AnyElement, AnyImageCache, App, Asset, AssetLogger, Bounds, ColorMatrix, DefiniteLength,
+    Element, ElementId, Entity, GlobalElementId, Hitbox, Image, ImageCache, ImageEffects,
+    InspectorElementId, InteractiveElement, Interactivity, LayoutId, Length, ObjectFit, Pixels,
+    RenderImage, Resource, SharedString, SharedUri, StyleRefinement, Styled, Task, Window,
+    decode_gif_image, decode_static_image, decode_webp_image, px,
 };
 use anyhow::{Result, anyhow};
 
@@ -139,6 +140,8 @@ where
 /// The style of an image element.
 pub struct ImageStyle {
     grayscale: bool,
+    /// BUBBLE: teinte, filtres de couleur et transformation (design system du jeu).
+    effects: ImageEffects,
     object_fit: ObjectFit,
     loading: Option<Box<dyn Fn() -> AnyElement>>,
     fallback: Option<Box<dyn Fn() -> AnyElement>>,
@@ -148,6 +151,7 @@ impl Default for ImageStyle {
     fn default() -> Self {
         Self {
             grayscale: false,
+            effects: ImageEffects::default(),
             object_fit: ObjectFit::Contain,
             loading: None,
             fallback: None,
@@ -163,6 +167,13 @@ pub trait StyledImage: Sized {
     /// Set the image to be displayed in grayscale.
     fn grayscale(mut self, grayscale: bool) -> Self {
         self.image_style().grayscale = grayscale;
+        self
+    }
+
+    /// BUBBLE: teinte, filtres de couleur et transformation de l'image. Avec `grayscale`, le
+    /// gris passe avant la matrice de couleur.
+    fn image_effects(mut self, effects: ImageEffects) -> Self {
+        self.image_style().effects = effects;
         self
     }
 
@@ -503,16 +514,36 @@ impl Element for Img {
                         .object_fit
                         .get_bounds(bounds, data.size(layout_state.frame_index));
                     let corner_radii = style.corner_radii.to_pixels(window.rem_size());
-                    window
-                        .paint_image(
-                            bounds,
-                            new_bounds,
-                            corner_radii,
-                            data,
-                            layout_state.frame_index,
-                            self.style.grayscale,
-                        )
-                        .log_err();
+                    // BUBBLE: les effets passent par `paint_image_with_effects`, le gris seul
+                    // reste sur le chemin de l'amont.
+                    let mut effects = self.style.effects;
+                    if effects.is_identity() {
+                        window
+                            .paint_image(
+                                bounds,
+                                new_bounds,
+                                corner_radii,
+                                data,
+                                layout_state.frame_index,
+                                self.style.grayscale,
+                            )
+                            .log_err();
+                    } else {
+                        if self.style.grayscale {
+                            // Le gris reste dans [0, 1] : il se compose dans la première étape.
+                            effects.color[0] = ColorMatrix::grayscale(1.).then(effects.color[0]);
+                        }
+                        window
+                            .paint_image_with_effects(
+                                bounds,
+                                new_bounds,
+                                corner_radii,
+                                &data,
+                                layout_state.frame_index,
+                                effects,
+                            )
+                            .log_err();
+                    }
                 } else if let Some(replacement) = &mut layout_state.replacement {
                     replacement.paint(window, cx);
                 }

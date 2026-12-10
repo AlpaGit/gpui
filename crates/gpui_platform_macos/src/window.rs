@@ -692,7 +692,8 @@ struct MacWindowState {
     pre_fullscreen_traffic_light_frames: Option<TrafficLightFrames>,
     transparent_titlebar: bool,
     previous_modifiers_changed_event: Option<PlatformInput>,
-    keystroke_for_do_command: Option<Keystroke>,
+    // BUBBLE: l’IME peut renvoyer l’appui natif à GPUI via doCommandBySelector.
+    key_down_for_do_command: Option<KeyDownEvent>,
     do_command_handled: Option<bool>,
     external_files_dragged: bool,
     // Whether the next left-mouse click is also the focusing click.
@@ -2249,7 +2250,8 @@ impl PlatformWindow for MacWindow {
         self.0.as_ref().lock().toggle_tab_bar_callback = Some(callback);
     }
 
-    fn draw(&self, scene: &gpui::Scene) {
+    // BUBBLE: transmet le résultat de la soumission au compositeur.
+    fn draw(&self, scene: &gpui::Scene) -> bool {
         if let Some(view_link) = &self.2 {
             view_link.did_present();
         }
@@ -2257,9 +2259,10 @@ impl PlatformWindow for MacWindow {
         let native_view_layout = native_views::plan_layout(&this, scene);
         native_views::update_background(&mut this, scene);
         native_views::scene_drawn(&mut this, scene);
-        this.renderer.draw(scene);
+        let drawn = this.renderer.draw(scene);
         drop(this);
         native_views::apply_layout(&self.0, native_view_layout);
+        drawn
     }
 
     unsafe fn attach_native_view(
@@ -2861,6 +2864,11 @@ pub(crate) unsafe fn native_cursor(style: CursorStyle) -> *mut AnyObject {
             CursorStyle::DragLink => msg_send![class!(NSCursor), dragLinkCursor],
             CursorStyle::DragCopy => msg_send![class!(NSCursor), dragCopyCursor],
             CursorStyle::ContextualMenu => msg_send![class!(NSCursor), contextualMenuCursor],
+            // BUBBLE: substituts publics NSCursor, également utilisables sur les macOS anciens.
+            CursorStyle::Move => msg_send![class!(NSCursor), closedHandCursor],
+            CursorStyle::Help | CursorStyle::Wait => msg_send![class!(NSCursor), arrowCursor],
+            CursorStyle::Cell => msg_send![class!(NSCursor), crosshairCursor],
+            CursorStyle::ZoomIn => msg_send![class!(NSCursor), pointingHandCursor],
         }
     }
 }
@@ -3061,7 +3069,9 @@ extern "C" fn handle_key_event(
             {
                 {
                     let mut lock = window_state.as_ref().lock();
-                    lock.keystroke_for_do_command = Some(key_down_event.keystroke.clone());
+                    // BUBBLE: la copie survit au rappel synchrone de l’IME ; l’événement
+                    // original reste disponible si l’IME n’appelle pas doCommandBySelector.
+                    lock.key_down_for_do_command = Some(key_down_event.clone());
                     lock.do_command_handled.take();
                     drop(lock);
                 }
@@ -3074,7 +3084,7 @@ extern "C" fn handle_key_event(
                         msg_send![input_context, handleEvent: native_event]
                     }
                 };
-                window_state.as_ref().lock().keystroke_for_do_command.take();
+                window_state.as_ref().lock().key_down_for_do_command.take();
                 if let Some(handled) = window_state.as_ref().lock().do_command_handled.take() {
                     return handled.to_objc();
                 } else if handled == Bool::YES {
@@ -3962,15 +3972,15 @@ extern "C" fn attributed_substring_for_proposed_range(
 extern "C" fn do_command_by_selector(this: &AnyObject, _: Sel, _: Sel) {
     let state = unsafe { get_window_state(this) };
     let mut lock = state.as_ref().lock();
-    let keystroke = lock.keystroke_for_do_command.take();
+    let key_down = lock.key_down_for_do_command.take();
     let mut event_callback = lock.event_callback.take();
     drop(lock);
 
-    if let Some((keystroke, callback)) = keystroke.zip(event_callback.as_mut()) {
+    if let Some((key_down, callback)) = key_down.zip(event_callback.as_mut()) {
         let handled = (callback)(PlatformInput::KeyDown(KeyDownEvent {
-            keystroke,
-            is_held: false,
-            prefer_character_input: false,
+            // BUBBLE: garder la répétition de l’appui physique pour les touches de la rangée.
+            is_held: key_down.number_row.is_some() && key_down.is_held,
+            ..key_down
         }));
         state.as_ref().lock().do_command_handled = Some(!handled.propagate);
     }

@@ -58,6 +58,10 @@ pub(crate) struct TestWindowState {
     frame_wake_count: Rc<Cell<usize>>,
     frame_scheduled: bool,
     frame_callback_pending: bool,
+    // BUBBLE: scènes présentées (`draw`), pour les tests de la présentation seule.
+    presented_frames: usize,
+    // BUBBLE: échec de soumission injecté par le test du rappel de présentation.
+    reject_next_presentation: bool,
     input_handler: Option<PlatformInputHandler>,
     text_input_configurations: Vec<TextInputConfiguration>,
     text_input_state_changes: Vec<TextInputStateChange>,
@@ -158,6 +162,9 @@ impl TestWindow {
             frame_wake_count: Rc::new(Cell::new(0)),
             frame_scheduled: false,
             frame_callback_pending: false,
+            // BUBBLE: scènes présentées (`presented_frames`).
+            presented_frames: 0,
+            reject_next_presentation: false,
             input_handler: None,
             text_input_configurations: Vec::new(),
             text_input_state_changes: Vec::new(),
@@ -175,6 +182,14 @@ impl TestWindow {
         if let Some(callback) = callback {
             callback();
         }
+    }
+
+    /// BUBBLE: joue le `WM_NCHITTEST` de Windows, qui peut arriver pendant un `update`.
+    pub fn simulate_hit_test_window_control(&self) -> Option<WindowControlArea> {
+        let mut callback = self.0.lock().hit_test_window_control_callback.take()?;
+        let area = callback();
+        self.0.lock().hit_test_window_control_callback = Some(callback);
+        area
     }
 
     pub fn simulate_scheduled_frame(&self) -> bool {
@@ -198,6 +213,18 @@ impl TestWindow {
 
     pub fn frame_scheduled(&self) -> bool {
         self.0.lock().frame_scheduled
+    }
+
+    /// BUBBLE: nombre de scènes présentées par la fenêtre (`draw` de la plateforme), dessinées ou
+    /// présentées seules.
+    pub fn presented_frames(&self) -> usize {
+        self.0.lock().presented_frames
+    }
+
+    // BUBBLE: simule une indisponibilité ponctuelle de la surface.
+    #[cfg(test)]
+    pub(crate) fn reject_next_presentation(&self) {
+        self.0.lock().reject_next_presentation = true;
     }
 
     pub fn simulate_visibility_change(&self, visibility: WindowVisibility) {
@@ -708,15 +735,21 @@ impl PlatformWindow for TestWindow {
         self.0.lock().appearance_change_callback = Some(callback);
     }
 
-    fn draw(&self, scene: &Scene) {
+    fn draw(&self, scene: &Scene) -> bool {
         let scale_factor = self.scale_factor();
         let mut state = self.0.lock();
         state.frame_callback_pending = true;
         state.frame_scheduled = true;
+        // BUBBLE: compte seulement les soumissions acceptées par la surface simulée.
+        if std::mem::take(&mut state.reject_next_presentation) {
+            return false;
+        }
+        state.presented_frames += 1;
         let device_size: Size<DevicePixels> = state.bounds.size.to_device_pixels(scale_factor);
         if let Some(renderer) = &mut state.renderer {
             renderer.render_scene(scene, device_size).warn_on_err();
         }
+        true
     }
 
     fn sprite_atlas(&self) -> sync::Arc<dyn crate::PlatformAtlas> {

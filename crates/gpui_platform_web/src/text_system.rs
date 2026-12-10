@@ -442,6 +442,15 @@ impl PlatformTextSystem for WebTextSystem {
     fn glyph_dilation_for_color(&self, color: Hsla) -> u8 {
         self.native.glyph_dilation_for_color(color)
     }
+
+    // BUBBLE: les polices de cosmic-text seulement ; un glyphe dessiné par le canvas du
+    // navigateur n'a pas de fichier.
+    fn font_data(&self, font_id: FontId) -> Option<gpui::FontData> {
+        if self.canvas_font(font_id).is_some() {
+            return None;
+        }
+        self.native.font_data(font_id)
+    }
 }
 
 impl CanvasFont {

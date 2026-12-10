@@ -2065,11 +2065,12 @@ impl PlatformWindow for WaylandWindow {
         self.0.callbacks.borrow_mut().button_layout_changed = Some(callback);
     }
 
-    fn draw(&self, scene: &Scene) {
+    // BUBBLE: transmet le résultat de la soumission Wayland.
+    fn draw(&self, scene: &Scene) -> bool {
         let mut state = self.borrow_mut();
         let state = &mut *state;
         let Some(renderer) = &mut state.renderer else {
-            return;
+            return false;
         };
 
         if renderer.device_lost() {
@@ -2091,7 +2092,7 @@ impl PlatformWindow for WaylandWindow {
             }
 
             state.redraw_requested = true;
-            return;
+            return false;
         }
 
         // Surface state changed during this GPUI tick is included in this presentation.
@@ -2100,7 +2101,8 @@ impl PlatformWindow for WaylandWindow {
             let callback = state.surface.frame(&state.globals.qh, state.surface.id());
             state.pending_frame_callback = Some(callback);
         }
-        if renderer.draw(scene) {
+        let submitted = renderer.draw(scene);
+        if submitted {
             state.presentation = PresentationState::Presented;
             self.0.frame_loop.set(FrameLoop::AwaitingCallback);
         } else {
@@ -2111,6 +2113,7 @@ impl PlatformWindow for WaylandWindow {
         if renderer.needs_redraw() {
             state.redraw_requested = true;
         }
+        submitted
     }
 
     fn schedule_frame(&self) {

@@ -238,7 +238,7 @@ fn tile_scene(tile: AtlasTile) -> Scene {
         }),
         AtlasTextureKind::Polychrome => scene.insert_primitive(PolychromeSprite {
             order: 0,
-            pad: 0,
+            rounded_clip: 0, // BUBBLE: clip arrondi hérité, aucun ici.
             tile,
             grayscale: PaddedBool32::from(false),
             opacity: 1.0,

@@ -38,5 +38,11 @@ pub(super) fn to_shape(style: CursorStyle) -> Shape {
         CursorStyle::DragLink => Shape::Alias,
         CursorStyle::DragCopy => Shape::Copy,
         CursorStyle::ContextualMenu => Shape::ContextMenu,
+        // BUBBLE: curseurs du client TS.
+        CursorStyle::Move => Shape::Move,
+        CursorStyle::Help => Shape::Help,
+        CursorStyle::Wait => Shape::Wait,
+        CursorStyle::Cell => Shape::Cell,
+        CursorStyle::ZoomIn => Shape::ZoomIn,
     }
 }

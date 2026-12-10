@@ -45,6 +45,25 @@ use std::{
 #[repr(C)]
 pub struct FontId(pub usize);
 
+/// BUBBLE: fichier d'une police chargée et index de sa face dans ce fichier
+/// ([`TextSystem::font_data`]). `Clone` : un compteur sur les octets, que la plateforme garde.
+#[derive(Clone)]
+pub struct FontData {
+    /// Octets du fichier, partagés avec la plateforme : jamais copiés.
+    pub bytes: Arc<dyn AsRef<[u8]> + Send + Sync>,
+    /// Face dans une collection (`.ttc`), 0 pour un fichier d'une face.
+    pub index: u32,
+}
+
+impl fmt::Debug for FontData {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FontData")
+            .field("len", &(*self.bytes).as_ref().len())
+            .field("index", &self.index)
+            .finish()
+    }
+}
+
 /// An opaque identifier for a specific font family.
 #[derive(Hash, PartialEq, Eq, Clone, Copy, Debug)]
 pub struct FontFamilyId(pub usize);
@@ -358,6 +377,22 @@ impl TextSystem {
             return *font_id;
         }
         self.resolve_font_uncached(font)
+    }
+
+    /// BUBBLE: vrai si `font` a été trouvée telle quelle par la plateforme, sans le repli
+    /// silencieux de `resolve_font` sur la police par défaut. À appeler après `resolve_font`.
+    pub fn is_resolved_directly(&self, font: &Font) -> bool {
+        matches!(
+            self.font_ids_by_font.read().get(font),
+            Some(CachedFont::Direct(_))
+        )
+    }
+
+    /// BUBBLE: octets et face de la police `font_id`, celle d'un run mis en forme (repli du
+    /// système compris) : le jeu rend lui-même les textes à contour, à ombre et les emoji en
+    /// COLR v1, que GPUI ne peint pas (`bubble-ui`, `text.rs`).
+    pub fn font_data(&self, font_id: FontId) -> Option<FontData> {
+        self.platform_text_system.font_data(font_id)
     }
 
     /// Prewarm any system font caches needed to shape text.

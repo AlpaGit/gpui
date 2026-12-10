@@ -1392,6 +1392,12 @@ pub(super) fn cursor_style_to_icon_names(style: CursorStyle) -> &'static [&'stat
         CursorStyle::DragLink => &["alias"],
         CursorStyle::DragCopy => &["copy"],
         CursorStyle::ContextualMenu => &["context-menu"],
+        // BUBBLE: curseurs du client TS.
+        CursorStyle::Move => &["move", "fleur"],
+        CursorStyle::Help => &["help", "question_arrow"],
+        CursorStyle::Wait => &["wait", "watch"],
+        CursorStyle::Cell => &["cell", "crosshair"],
+        CursorStyle::ZoomIn => &["zoom-in"],
     }
 }
 

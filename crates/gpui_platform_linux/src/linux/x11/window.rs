@@ -1778,11 +1778,12 @@ impl PlatformWindow for X11Window {
         self.0.callbacks.borrow_mut().button_layout_changed = Some(callback);
     }
 
-    fn draw(&self, scene: &Scene) {
+    // BUBBLE: transmet le résultat de la soumission X11.
+    fn draw(&self, scene: &Scene) -> bool {
         let mut inner = self.0.state.borrow_mut();
         let inner = &mut *inner;
         let Some(renderer) = &mut inner.renderer else {
-            return;
+            return false;
         };
 
         if renderer.device_lost() {
@@ -1802,14 +1803,15 @@ impl PlatformWindow for X11Window {
             }
 
             inner.force_render_after_recovery = true;
-            return;
+            return false;
         }
 
-        renderer.draw(scene);
+        let submitted = renderer.draw(scene);
 
         if renderer.needs_redraw() {
             inner.force_render_after_recovery = true;
         }
+        submitted
     }
 
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {

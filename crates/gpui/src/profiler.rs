@@ -1193,6 +1193,8 @@ enum WindowActivity {
 #[cfg(feature = "profiler")]
 pub struct WindowProfiler {
     window_id: WindowId,
+    // BUBBLE: includes direct presentations of updated external textures.
+    pub(crate) present_count: u64,
     active_activities: SmallVec<[WindowActivity; 4]>,
     active_actions: SmallVec<[(&'static str, Instant); 2]>,
     dirty_to_present_histogram: Histogram<u64>,
@@ -1225,6 +1227,7 @@ impl WindowProfiler {
     pub fn new(window_id: WindowId) -> anyhow::Result<Self> {
         let profiler = Self {
             window_id,
+            present_count: 0,
             active_activities: SmallVec::new(),
             active_actions: SmallVec::new(),
             dirty_to_present_histogram: Histogram::new(3).map_err(|error| {
@@ -1502,6 +1505,7 @@ impl WindowProfiler {
         scene_animating: bool,
     ) {
         let throttled = std::mem::take(&mut self.throttled_since_present);
+        self.present_count += 1;
         let mut responded_to_input = false;
         if let Some(first_input_at) = self.first_input_at.take()
             && !throttled

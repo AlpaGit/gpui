@@ -458,14 +458,15 @@ impl MetalRenderer {
         // nothing to do
     }
 
-    pub fn draw(&mut self, scene: &Scene) {
+    // BUBBLE: confirme la soumission Metal après la validation du tampon.
+    pub fn draw(&mut self, scene: &Scene) -> bool {
         let layer = match &self.layer {
             Some(l) => l.clone(),
             None => {
                 log::error!(
                     "draw() called on headless renderer - use render_scene_to_image() instead"
                 );
-                return;
+                return false;
             }
         };
         // Native views sit beneath the layer, so it can only be opaque, and
@@ -480,7 +481,7 @@ impl MetalRenderer {
                 "failed to retrieve next drawable, drawable size: {:?}",
                 layer.drawableSize()
             );
-            return;
+            return false;
         };
         // The drawable was sized when the layer handed it out, which can be
         // before a resize the layer has since taken.
@@ -494,7 +495,7 @@ impl MetalRenderer {
             Ok(command_buffer) => command_buffer,
             Err(error) => {
                 log::error!("failed to render: {error:#}");
-                return;
+                return false;
             }
         };
 
@@ -506,6 +507,7 @@ impl MetalRenderer {
             command_buffer.presentDrawable(ProtocolObject::from_ref(&*drawable));
             command_buffer.commit();
         }
+        true
     }
 
     fn render_frame(
@@ -822,6 +824,23 @@ impl MetalRenderer {
                     self.draw_native_views(range, instance_bindings, &command_encoder)
                 }
                 PrimitiveBatch::SubpixelSprites { .. } => unreachable!(),
+                // BUBBLE: les images teintées ou transformées ne sont dessinées que par le moteur
+                // wgpu; macOS will transition to wgpu. Logged once.
+                PrimitiveBatch::PolychromeEffectSprites { .. } => {
+                    static REPORTED: std::sync::Once = std::sync::Once::new();
+                    REPORTED.call_once(|| {
+                        log::error!(
+                            "images with effects (tint, transformation) are not drawn by the Metal renderer"
+                        );
+                    });
+                }
+                // BUBBLE: les calques d'opacité de groupe ne sont dessinés que par wgpu.
+                PrimitiveBatch::OpacityLayers(_) => {
+                    static REPORTED: std::sync::Once = std::sync::Once::new();
+                    REPORTED.call_once(|| {
+                        log::error!("opacity layers are not drawn by the Metal renderer");
+                    });
+                }
             }
         }
 
@@ -1205,7 +1224,11 @@ impl MetalRenderer {
         }
 
         for (index, surface) in surfaces.iter().enumerate() {
-            let image_buffer = &surface.image_buffer;
+            // BUBBLE: le moteur Metal ne dessine que les images CoreVideo ; les textures du
+            // moteur de jeu passent par wgpu.
+            let gpui::SurfaceContent::ImageBuffer(image_buffer) = &surface.content else {
+                continue;
+            };
             let texture_size = size(
                 DevicePixels::from(CVPixelBufferGetWidth(image_buffer) as i32),
                 DevicePixels::from(CVPixelBufferGetHeight(image_buffer) as i32),
@@ -1840,7 +1863,10 @@ mod tests {
             order: 0,
             bounds,
             content_mask: ContentMask { bounds },
-            image_buffer: image_buffer.clone(),
+            // BUBBLE: contenu de surface en enum (image CoreVideo ou texture du jeu).
+            content: gpui::SurfaceContent::ImageBuffer(image_buffer.clone()),
+            // BUBBLE: clip arrondi hérité, que Metal ne lit pas.
+            rounded_clip: 0,
         });
         drop(image_buffer);
         scene.finish();

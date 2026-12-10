@@ -1615,7 +1615,8 @@ mod tests {
             assert_eq!(actual.thickness, expected.thickness);
             assert_eq!(actual.wavy, expected.wavy);
             assert_eq!(actual.order, expected.order);
-            assert_eq!(actual.pad, expected.pad);
+            // BUBBLE: le bourrage de l'amont porte le clip arrondi hérité.
+            assert_eq!(actual.rounded_clip, expected.rounded_clip);
         }
     }
 
