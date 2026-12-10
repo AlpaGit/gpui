@@ -17,11 +17,7 @@ const outline = headings.filter(({ depth }) => depth === 2 || depth === 3);
 
 <DocsLayout title={`${title} — GPUI Docs`} {description} {source} {outline}>
   <main id="main-content" tabindex="-1" class="min-w-0">
-    <div
-      aria-hidden="true"
-      class="box-content hidden h-5 border-b py-3 lg:block"
-    >
-    </div>
+    <div aria-hidden="true" class="box-content hidden h-5 py-3 lg:block"></div>
     {
       outline.length > 0 && (
         <MobileMenu label="On this page" until="xl" class="border-b">

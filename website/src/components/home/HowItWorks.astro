@@ -13,9 +13,7 @@ struct Counter {
 }
 
 impl Render for Counter {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>)
-        -> impl IntoElement
-    {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .id("counter")
             .child(format!("Count: {}", self.count))
@@ -70,12 +68,16 @@ const layoutCss = `.card {
       <span class="inline-block max-w-full">GPUI will feel familiar.</span>
     </h2>
   </ContentWidth>
-  <ul class="mt-10 space-y-8 sm:mt-12">
+  <ul
+    class="mt-10 space-y-8 sm:mt-12 [&::selection]:bg-transparent [&>li::selection]:bg-transparent"
+  >
     <li>
       <ContentWidth class="space-y-2">
         <Eyebrow>Views</Eyebrow>
         <h3 class="text-xl">Declarative views, without a Virtual DOM</h3>
-        <p class="text-neutral-700 dark:text-neutral-300">
+        <p
+          class="text-neutral-700 dark:text-neutral-300 [&_code]:rounded-sm [&_code]:bg-neutral-200 [&_code]:px-[0.375em] [&_code]:py-[0.125em] [&_code]:text-[0.875em] [&_code]:box-decoration-clone dark:[&_code]:bg-neutral-800"
+        >
           Like React, views build element trees from state, and event handlers
           live in the same <code>render</code> method. GPUI rebuilds the tree only
           when you call <code>cx.notify()</code> and draws it directly on the GPU,

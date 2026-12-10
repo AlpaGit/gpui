@@ -97,6 +97,17 @@
     );
   }
 
+  ::selection {
+    background-color: light-dark(
+      var(--color-neutral-300),
+      var(--color-neutral-700)
+    );
+  }
+
+  :where(html, body, main, section)::selection {
+    background-color: transparent;
+  }
+
   html[data-theme="light"] {
     color-scheme: light;
   }
