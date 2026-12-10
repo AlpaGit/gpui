@@ -35,6 +35,7 @@ use windows::{
 };
 
 use crate::graphics::{GraphicsSession, WINDOWING_REQUIRES_D3D11};
+use crate::image_cursor::CursorImages;
 use crate::*;
 use gpui::*;
 use windows::Win32::Graphics::Gdi::{RDW_INVALIDATE, RedrawWindow};
@@ -94,6 +95,7 @@ pub(crate) struct WindowsPlatformState {
     jump_list: RefCell<JumpList>,
     // NOTE: standard cursor handles don't need to close.
     pub(crate) current_cursor: Cell<Option<HCURSOR>>,
+    cursor_images: RefCell<CursorImages>,
     /// Shared with each window so `WM_SETCURSOR` can read it directly.
     pub(crate) cursor_visible: Arc<AtomicBool>,
     /// Shared with each window to coordinate draws across windows on the UI
@@ -128,6 +130,7 @@ impl WindowsPlatformState {
             callbacks,
             jump_list: RefCell::new(jump_list),
             current_cursor: Cell::new(current_cursor),
+            cursor_images: RefCell::new(CursorImages::default()),
             cursor_visible: Arc::new(AtomicBool::new(true)),
             draw_coordinator: Rc::new(DrawCoordinator::new()),
             graphics: RefCell::new(None),
@@ -183,9 +186,19 @@ impl Drop for PowerRequest {
 }
 
 impl WindowsPlatform {
+    fn set_native_cursor(&self, cursor: Option<HCURSOR>) {
+        if self.inner.state.current_cursor.replace(cursor).map(|c| c.0) != cursor.map(|c| c.0) {
+            self.post_message(
+                WM_GPUI_CURSOR_STYLE_CHANGED,
+                WPARAM(self.inner.validation_number),
+                LPARAM(cursor.map_or(0, |c| c.0 as isize)),
+            );
+        }
+    }
+
     pub fn new(headless: bool) -> Result<Self> {
         anyhow::ensure!(
-            headless || cfg!(feature = "d3d11"),
+            headless || cfg!(any(feature = "d3d11", feature = "wgpu")),
             WINDOWING_REQUIRES_D3D11
         );
         unsafe {
@@ -194,7 +207,7 @@ impl WindowsPlatform {
         // A platform that can become windowed needs the real text system from the start: the app
         // keeps the one it's created with.
         let text_system: Arc<dyn PlatformTextSystem> = if !headless {
-            Arc::new(DirectWriteTextSystem::new().context("Error creating DirectWriteTextSystem")?)
+            crate::graphics::text_system()?
         } else {
             Arc::new(gpui::NoopTextSystem::new())
         };
@@ -449,6 +462,22 @@ impl WindowsPlatform {
                 );
             }
         });
+        // The wgpu renderer recovers a lost device off this thread, and wakes this thread to
+        // hand the new device to the windows.
+        #[cfg(feature = "wgpu")]
+        {
+            let platform_window: SafeHwnd = self.handle.into();
+            let validation_number = self.inner.validation_number;
+            gpui_renderer_wgpu::set_recovery_waker(move || unsafe {
+                // Fails only once the platform window is gone, with nothing left to recover.
+                let _ = PostMessageW(
+                    Some(platform_window.as_raw()),
+                    WM_GPUI_GPU_RECOVERY,
+                    WPARAM(validation_number),
+                    LPARAM(0),
+                );
+            });
+        }
         *self.inner.state.graphics.borrow_mut() = Some(graphics);
         self.begin_vsync_thread(device_monitor);
         Ok(())
@@ -1015,15 +1044,17 @@ impl Platform for WindowsPlatform {
     }
 
     fn set_cursor_style(&self, style: CursorStyle) {
-        let hcursor = load_cursor(style);
-        if self.inner.state.current_cursor.get().map(|c| c.0) != hcursor.map(|c| c.0) {
-            self.post_message(
-                WM_GPUI_CURSOR_STYLE_CHANGED,
-                WPARAM(self.inner.validation_number),
-                LPARAM(hcursor.map_or(0, |c| c.0 as isize)),
-            );
-            self.inner.state.current_cursor.set(hcursor);
-        }
+        self.set_native_cursor(load_cursor(style));
+    }
+
+    fn set_cursor_image(&self, image: CursorImage, scale: f32) {
+        let cursor = self
+            .inner
+            .state
+            .cursor_images
+            .borrow_mut()
+            .get(image, scale);
+        self.set_native_cursor(cursor.or_else(|| load_cursor(CursorStyle::PointingHand)));
     }
 
     fn hide_cursor_until_mouse_moves(&self) {
@@ -1244,10 +1275,12 @@ impl WindowsPlatformInner {
             WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD
             | WM_GPUI_DOCK_MENU_ACTION
             | WM_GPUI_KEYBOARD_LAYOUT_CHANGED => self.handle_gpui_events(msg, wparam, lparam),
-            #[cfg(feature = "d3d11")]
+            #[cfg(all(feature = "d3d11", not(feature = "wgpu")))]
             WM_GPUI_FORCE_UPDATE_WINDOW | WM_GPUI_GPU_DEVICE_LOST => {
                 self.handle_gpui_events(msg, wparam, lparam)
             }
+            #[cfg(feature = "wgpu")]
+            WM_GPUI_GPU_RECOVERY => self.handle_gpui_events(msg, wparam, lparam),
             WM_POWERBROADCAST => self.handle_power_broadcast(wparam, lparam),
             WM_DISPLAYCHANGE => self.handle_display_change(),
             WM_QUERYENDSESSION => Some(1),
@@ -1267,7 +1300,7 @@ impl WindowsPlatformInner {
             return None;
         }
         match message {
-            #[cfg(feature = "d3d11")]
+            #[cfg(all(feature = "d3d11", not(feature = "wgpu")))]
             WM_GPUI_FORCE_UPDATE_WINDOW => {
                 self.broadcast_recovery_message(message, lparam);
                 Some(0)
@@ -1275,8 +1308,14 @@ impl WindowsPlatformInner {
             WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD => self.run_foreground_task(),
             WM_GPUI_DOCK_MENU_ACTION => self.handle_dock_action_event(lparam.0 as _),
             WM_GPUI_KEYBOARD_LAYOUT_CHANGED => self.handle_keyboard_layout_change(),
-            #[cfg(feature = "d3d11")]
+            #[cfg(all(feature = "d3d11", not(feature = "wgpu")))]
             WM_GPUI_GPU_DEVICE_LOST => self.handle_device_lost(lparam),
+            // A lost device was reported, or the next device is ready.
+            #[cfg(feature = "wgpu")]
+            WM_GPUI_GPU_RECOVERY => {
+                gpui_renderer_wgpu::pump_recovery();
+                Some(0)
+            }
             _ => unreachable!(),
         }
     }
@@ -1439,7 +1478,7 @@ impl WindowsPlatformInner {
         Some(1)
     }
 
-    #[cfg(feature = "d3d11")]
+    #[cfg(all(feature = "d3d11", not(feature = "wgpu")))]
     fn handle_device_lost(&self, lparam: LPARAM) -> Option<isize> {
         let graphics = unsafe { (lparam.0 as *const GraphicsSession).as_ref()? };
         // A detached monitor can finish recovery after a new session has started.
@@ -1457,7 +1496,7 @@ impl WindowsPlatformInner {
         Some(0)
     }
 
-    #[cfg(feature = "d3d11")]
+    #[cfg(all(feature = "d3d11", not(feature = "wgpu")))]
     fn broadcast_recovery_message(&self, message: u32, lparam: LPARAM) {
         let Some(windows) = self.raw_window_handles.upgrade() else {
             return;
@@ -1816,6 +1855,17 @@ unsafe extern "system" fn window_procedure(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    // BUBBLE: même traitement des paniques en debug et dans l'exécutable joueur.
+    // SAFETY: Win32 fournit les paramètres de ce message, valides pendant l'appel synchrone.
+    crate::fatal_panic::boundary(|| unsafe { dispatch_platform_message(hwnd, msg, wparam, lparam) })
+}
+
+unsafe fn dispatch_platform_message(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
     if msg == WM_NCCREATE {
         let params = unsafe { &*(lparam.0 as *const CREATESTRUCTW) };
         let creation_context = params.lpCreateParams as *mut PlatformWindowCreateContext;
@@ -1851,15 +1901,7 @@ unsafe extern "system" fn window_procedure(
     }
     let inner = unsafe { &*ptr };
     let result = if let Some(inner) = inner.upgrade() {
-        if cfg!(debug_assertions) {
-            let inner = std::panic::AssertUnwindSafe(inner);
-            match std::panic::catch_unwind(|| { inner }.handle_msg(hwnd, msg, wparam, lparam)) {
-                Ok(result) => result,
-                Err(_) => std::process::abort(),
-            }
-        } else {
-            inner.handle_msg(hwnd, msg, wparam, lparam)
-        }
+        inner.handle_msg(hwnd, msg, wparam, lparam)
     } else {
         unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
     };
@@ -1919,7 +1961,7 @@ mod tests {
 
     use super::{encode_restart_arguments, username_and_password};
 
-    #[cfg(not(feature = "d3d11"))]
+    #[cfg(not(any(feature = "d3d11", feature = "wgpu")))]
     #[test]
     fn test_platform_runs_headless_without_d3d11() -> anyhow::Result<()> {
         use std::{cell::RefCell, rc::Rc};
@@ -2175,6 +2217,13 @@ mod tests {
                 "a\nb\nc\rd".to_string(),
                 vec![6],
             )),
+        );
+
+        // BUBBLE: external Windows apps writing only CF_TEXT rely on OS-synthesized CF_UNICODETEXT.
+        crate::write_ansi_text_for_test(b"copied externally");
+        assert_eq!(
+            read_from_clipboard(),
+            Some(ClipboardItem::new_string("copied externally".to_string())),
         );
     }
 }

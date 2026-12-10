@@ -26,10 +26,27 @@ use gpui::*;
 pub(crate) struct FontRenderingParams {
     gamma_ratios: [f32; 4],
     grayscale_enhanced_contrast: f32,
-    #[cfg(feature = "d3d11")]
+    #[cfg(any(feature = "d3d11", feature = "wgpu"))]
     subpixel_enhanced_contrast: f32,
-    #[cfg(feature = "d3d11")]
+    #[cfg(any(feature = "d3d11", feature = "wgpu"))]
     is_bgr: bool,
+}
+
+#[cfg(feature = "wgpu")]
+impl FontRenderingParams {
+    /// The system's text settings, for the wgpu renderer's glyph shaders.
+    pub(crate) fn to_wgpu(&self) -> gpui_renderer_wgpu::PlatformTextRendering {
+        gpui_renderer_wgpu::PlatformTextRendering {
+            gamma_ratios: self.gamma_ratios,
+            grayscale_enhanced_contrast: self.grayscale_enhanced_contrast,
+            subpixel_enhanced_contrast: self.subpixel_enhanced_contrast,
+        }
+    }
+
+    /// Whether the display's subpixels are in blue, green, red order.
+    pub(crate) fn is_bgr(&self) -> bool {
+        self.is_bgr
+    }
 }
 
 #[cfg(feature = "d3d11")]
@@ -60,9 +77,9 @@ pub(crate) fn system_font_rendering_params() -> &'static FontRenderingParams {
         FontRenderingParams {
             gamma_ratios: gpui::get_gamma_correction_ratios(params.GetGamma()),
             grayscale_enhanced_contrast: params.GetGrayscaleEnhancedContrast(),
-            #[cfg(feature = "d3d11")]
+            #[cfg(any(feature = "d3d11", feature = "wgpu"))]
             subpixel_enhanced_contrast: params.GetEnhancedContrast(),
-            #[cfg(feature = "d3d11")]
+            #[cfg(any(feature = "d3d11", feature = "wgpu"))]
             is_bgr: params.GetPixelGeometry() == DWRITE_PIXEL_GEOMETRY_BGR,
         }
     })

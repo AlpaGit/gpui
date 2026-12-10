@@ -19,8 +19,11 @@ doctest = false
 default = ["gpui/default", "d3d11"]
 # Without a renderer, the Windows platform can run headless but cannot open windows.
 d3d11 = ["dep:gpui_renderer_d3d11"]
-bench-support = ["gpui/bench-support", "gpui_renderer_d3d11?/bench-support"]
-test-support = ["gpui/test-support", "gpui_renderer_d3d11?/test-support"]
+# Draws windows with wgpu (Direct3D 12, then Vulkan, then OpenGL, then WARP) instead of
+# Direct3D 11. Takes precedence over `d3d11` when both are enabled.
+wgpu = ["dep:gpui_renderer_wgpu"]
+bench-support = ["gpui/bench-support", "gpui_renderer_d3d11?/bench-support", "gpui_renderer_wgpu?/bench-support"]
+test-support = ["gpui/test-support", "gpui_renderer_d3d11?/test-support", "gpui_renderer_wgpu?/test-support"]
 screen-capture = ["gpui/screen-capture", "scap"]
 
 
@@ -32,6 +35,8 @@ dunce.workspace = true
 futures.workspace = true
 gpui.workspace = true
 gpui_renderer_d3d11 = { workspace = true, optional = true }
+# BUBBLE: windows drawn by wgpu (`wgpu` feature).
+gpui_renderer_wgpu = { workspace = true, optional = true }
 gpui_util.workspace = true
 image.workspace = true
 itertools.workspace = true
@@ -72,6 +77,9 @@ windows-registry.workspace = true
 [target.'cfg(target_os = "windows")'.dependencies.scap]
 workspace = true
 optional = true
+
+[dev-dependencies]
+async-task.workspace = true
 
 [package.metadata.cargo-shear]
 ignored = ["scap"]

@@ -29,7 +29,9 @@ use windows::{
 };
 
 use crate::direct_manipulation::DirectManipulationHandler;
-use crate::graphics::{GraphicsRenderer, GraphicsSession};
+use crate::graphics::{
+    GraphicsRenderer, GraphicsRendererExt as _, GraphicsSession, GraphicsSessionExt as _,
+};
 use crate::*;
 use gpui::*;
 
@@ -91,6 +93,9 @@ pub struct WindowsWindowState {
     hwnd: HWND,
     pub(crate) a11y: RefCell<Option<A11yState>>,
     pub mouse_position: Cell<Point<Pixels>>,
+    /// BUBBLE: state of the Win32 modal move and resize loop (`size_move.rs`), a `Copy` scalar
+    /// in a `Cell` that re-entrant messages can update.
+    pub(crate) size_move: Cell<SizeMoveState>,
 }
 
 pub(crate) struct WindowsWindowInner {
@@ -145,7 +150,7 @@ impl WindowsWindowState {
         let border_offset = WindowBorderOffset::default();
         let restore_from_minimized = None;
         let font_params = system_font_rendering_params();
-        #[cfg(feature = "d3d11")]
+        #[cfg(all(feature = "d3d11", not(feature = "wgpu")))]
         let font_params = font_params.into();
         let renderer = graphics.create_renderer(hwnd, font_params)?;
         let callbacks = Callbacks::default();
@@ -195,6 +200,7 @@ impl WindowsWindowState {
             direct_manipulation,
             a11y: RefCell::new(None),
             mouse_position: Cell::new(Point::default()),
+            size_move: Cell::new(SizeMoveState::default()),
         })
     }
 
@@ -498,7 +504,19 @@ impl WindowsWindow {
                 .unwrap_or(""),
         );
 
-        let (mut dwexstyle, dwstyle) = if params.kind == WindowKind::PopUp {
+        // BUBBLE: with wgpu, a transparent popup draws into its own DirectComposition visual,
+        // without a redirection bitmap behind it. It has no frame, and doesn't take the focus
+        // when clicked if it was opened without it.
+        let composed = params.kind == WindowKind::PopUp
+            && params.window_background == WindowBackgroundAppearance::Transparent
+            && graphics.composes_transparent_popups();
+        let (mut dwexstyle, dwstyle) = if composed {
+            let mut exstyle = WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOREDIRECTIONBITMAP;
+            if !params.focus {
+                exstyle |= WS_EX_NOACTIVATE;
+            }
+            (exstyle, WS_POPUP)
+        } else if params.kind == WindowKind::PopUp {
             (WS_EX_TOOLWINDOW | WS_EX_TOPMOST, WINDOW_STYLE(0x0))
         } else {
             let mut dwstyle = WS_SYSMENU;
@@ -578,26 +596,50 @@ impl WindowsWindow {
         let hwnd = creation_result?;
         let this = this.unwrap();
 
-        register_drag_drop(&this)?;
-        set_non_rude_hwnd(hwnd, true);
-        configure_dwm_dark_mode(hwnd, appearance);
-        if params.kind == WindowKind::PopUp {
-            hide_dwm_border(hwnd, windows_build_number);
-        }
-        this.state.border_offset.update(hwnd)?;
-        let placement =
-            retrieve_window_placement(hwnd, display, params.bounds, &this.state.border_offset)?;
-        if params.show {
-            let mut placement = placement;
-            if !params.focus {
-                placement.showCmd = SW_SHOWNOACTIVATE.0 as u32;
+        // BUBBLE: the end of the opening, renderer included, runs after `CreateWindowExW`. A
+        // failure destroys the created window (`WM_DESTROY` re-enables a dialog's parent),
+        // instead of leaving it alive, hidden and without a renderer.
+        let finish = || -> Result<()> {
+            register_drag_drop(&this)?;
+            // BUBBLE: the wgpu renderer is created here rather than inside `CreateWindowExW`: a
+            // driver could block forever on a lock while a device created during adapter
+            // selection was released there.
+            this.state.renderer.borrow_mut().attach()?;
+            set_non_rude_hwnd(hwnd, true);
+            configure_dwm_dark_mode(hwnd, appearance);
+            if params.kind == WindowKind::PopUp {
+                hide_dwm_border(hwnd, windows_build_number);
             }
-            unsafe { SetWindowPlacement(hwnd, &placement)? };
-        } else {
-            this.state.initial_placement.set(Some(WindowOpenStatus {
-                placement,
-                state: WindowOpenState::Windowed,
-            }));
+            this.state.border_offset.update(hwnd)?;
+            // BUBBLE: a popup opened without focus keeps its bounds, even off every display, so
+            // offscreen captures and benches don't disturb the desktop.
+            let keep_bounds = params.kind == WindowKind::PopUp && !params.focus;
+            let placement = retrieve_window_placement(
+                hwnd,
+                display,
+                params.bounds,
+                &this.state.border_offset,
+                keep_bounds,
+            )?;
+            if params.show {
+                let mut placement = placement;
+                if !params.focus {
+                    placement.showCmd = SW_SHOWNOACTIVATE.0 as u32;
+                }
+                unsafe { SetWindowPlacement(hwnd, &placement)? };
+            } else {
+                this.state.initial_placement.set(Some(WindowOpenStatus {
+                    placement,
+                    state: WindowOpenState::Windowed,
+                }));
+            }
+            Ok(())
+        };
+        if let Err(error) = finish() {
+            // SAFETY: `hwnd` was just created by `CreateWindowExW` on this thread, and nothing
+            // else destroys it before this function returns.
+            unsafe { DestroyWindow(hwnd) }.log_err();
+            return Err(error);
         }
 
         Ok(Self { inner: this })
@@ -642,6 +684,8 @@ impl Drop for WindowsWindow {
                     return;
                 }
                 let handle = this.hwnd;
+                // BUBBLE: the renderer's surface doesn't outlive the window it draws.
+                this.state.renderer.borrow_mut().release_surface();
                 unsafe {
                     RevokeDragDrop(handle).log_err();
                     DestroyWindow(handle).log_err();
@@ -688,7 +732,10 @@ impl PlatformWindow for WindowsWindow {
                         bounds.origin.y.0,
                         rect.right - rect.left,
                         rect.bottom - rect.top,
-                        SWP_NOMOVE,
+                        // BUBBLE: resizing neither activates nor raises the window: a bench
+                        // window opened without focus off the displays keeps the desktop's
+                        // keyboard focus.
+                        SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER,
                     )
                     .context("unable to set window content size")
                     .log_err();
@@ -710,6 +757,12 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn mouse_position(&self) -> Point<Pixels> {
+        // BUBBLE: closing the active window sends `WM_ACTIVATE` before `WM_DESTROY`, and the
+        // deferred activation callback reads the mouse after the HWND is gone, where
+        // `ScreenToClient` fails. The last known position (`WM_MOUSEMOVE`) stands in.
+        if self.inner.destroyed.get() {
+            return self.state.mouse_position.get();
+        }
         let scale_factor = self.scale_factor();
         let point = unsafe {
             let mut point: POINT = std::mem::zeroed();
@@ -749,6 +802,17 @@ impl PlatformWindow for WindowsWindow {
         let msg = msg.to_string();
         let detail_string = detail.map(|detail| detail.to_string());
         let answers = answers.to_vec();
+        // BUBBLE: the box shows its window's title rather than the English name of its level
+        // ("Info"); the level keeps its icon. Read here, on the window's thread, so the box's
+        // thread sends it no message.
+        let window_title = {
+            let mut buffer = [0u16; 256];
+            // SAFETY: `hwnd` is this thread's window, alive as long as `self`; the call writes
+            // at most `buffer.len()` units into our `buffer` and keeps nothing.
+            let length = unsafe { GetWindowTextW(self.inner.hwnd, &mut buffer) };
+            let length = usize::try_from(length).unwrap_or(0).min(buffer.len());
+            (length > 0).then(|| HSTRING::from_wide(&buffer[..length]))
+        };
         let dialog = crate::dialog::show_dialog(
             Some(self.inner.dialog_owner.clone()),
             &self.inner.executor,
@@ -774,7 +838,9 @@ impl PlatformWindow for WindowsWindow {
                             main_icon = TD_ERROR_ICON;
                         }
                     };
-                    config.pszWindowTitle = title;
+                    config.pszWindowTitle = window_title.as_ref().map_or(title, |window_title| {
+                        PCWSTR::from_raw(window_title.as_ptr())
+                    });
                     config.Anonymous1.pszMainIcon = main_icon;
                     let instruction = HSTRING::from(msg);
                     config.pszMainInstruction = PCWSTR::from_raw(instruction.as_ptr());
@@ -924,7 +990,8 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn is_subpixel_rendering_supported(&self) -> bool {
-        true
+        // BUBBLE: a composed window blends its premultiplied content with the desktop.
+        !self.state.renderer.borrow().is_composed()
     }
 
     fn set_title(&mut self, title: &str) {
@@ -935,6 +1002,10 @@ impl PlatformWindow for WindowsWindow {
 
     fn set_background_appearance(&self, background_appearance: WindowBackgroundAppearance) {
         self.state.background_appearance.set(background_appearance);
+        if self.state.renderer.borrow().is_composed() {
+            // BUBBLE: the premultiplied content already is the window's only background.
+            return;
+        }
         let hwnd = self.inner.hwnd;
         let build_number = self.inner.windows_build_number;
 
@@ -1061,15 +1132,21 @@ impl PlatformWindow for WindowsWindow {
             .set(Some(callback));
     }
 
-    fn draw(&self, scene: &Scene) {
-        self.state
+    // BUBBLE: reports whether the compositor received the frame.
+    fn draw(&self, scene: &Scene) -> bool {
+        let outcome = self
+            .state
             .renderer
             .borrow_mut()
-            .draw(scene, self.state.background_appearance.get())
-            .log_err();
+            .draw_frame(scene, self.state.background_appearance.get());
+        if outcome.needs_redraw {
+            self.state.force_render_pending.set(true);
+        }
+        outcome.submitted
     }
 
-    #[cfg(feature = "test-support")]
+    // BUBBLE: the wgpu renderer also captures outside of tests (UI parity benches).
+    #[cfg(any(feature = "test-support", feature = "wgpu"))]
     fn render_to_image(&self, scene: &Scene) -> anyhow::Result<image::RgbaImage> {
         self.state
             .renderer
@@ -1474,6 +1551,12 @@ unsafe extern "system" fn window_procedure(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    // BUBBLE: a panic in rendering or in a UI callback stops before crossing Win32.
+    // SAFETY: Win32 provides this message's parameters, valid during the synchronous call.
+    crate::fatal_panic::boundary(|| unsafe { dispatch_window_message(hwnd, msg, wparam, lparam) })
+}
+
+unsafe fn dispatch_window_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if msg == WM_NCCREATE {
         let window_params = unsafe { &*(lparam.0 as *const CREATESTRUCTW) };
         let window_creation_context = window_params.lpCreateParams as *mut WindowCreateContext;
@@ -1528,7 +1611,7 @@ pub(crate) fn window_from_hwnd(hwnd: HWND) -> Option<Rc<WindowsWindowInner>> {
     }
 }
 
-fn get_module_handle() -> HMODULE {
+pub(crate) fn get_module_handle() -> HMODULE {
     unsafe {
         let mut h_module = std::mem::zeroed();
         GetModuleHandleExW(
@@ -1606,6 +1689,7 @@ fn retrieve_window_placement(
     display: WindowsDisplay,
     initial_bounds: Bounds<Pixels>,
     border_offset: &WindowBorderOffset,
+    keep_bounds: bool,
 ) -> Result<WINDOWPLACEMENT> {
     let mut placement = WINDOWPLACEMENT {
         length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
@@ -1613,7 +1697,7 @@ fn retrieve_window_placement(
     };
     unsafe { GetWindowPlacement(hwnd, &mut placement)? };
     // the bounds may be not inside the display
-    let bounds = if display.check_given_bounds(initial_bounds) {
+    let bounds = if keep_bounds || display.check_given_bounds(initial_bounds) {
         initial_bounds
     } else {
         display.default_bounds()
@@ -1625,7 +1709,26 @@ fn retrieve_window_placement(
     // monitor Windows picked by default, which can have a different DPI than `display`
     // and would otherwise throw off the physical position (e.g. leaving the window
     // partially off-screen when moved to a monitor with a different scale factor).
-    let bounds = bounds.to_device_pixels(display.scale_factor());
+    let mut bounds = bounds.to_device_pixels(display.scale_factor());
+    // BUBBLE: a bench window asked to the right of every display (`Bounds::off_screen`) is put
+    // at the virtual screen's real right edge, in physical pixels, plus a margin. Each display
+    // gives its logical bounds at its own scale, so converting the origin by one display's scale
+    // could land it on a display of another scale.
+    let right_of_all_displays = || {
+        WindowsDisplay::displays()
+            .iter()
+            .all(|other| initial_bounds.origin.x >= other.bounds().right())
+    };
+    if keep_bounds && right_of_all_displays() {
+        let (left, top, width) = unsafe {
+            (
+                GetSystemMetrics(SM_XVIRTUALSCREEN),
+                GetSystemMetrics(SM_YVIRTUALSCREEN),
+                GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            )
+        };
+        bounds.origin = point(DevicePixels(left + width + 200), DevicePixels(top));
+    }
     placement.rcNormalPosition = calculate_window_rect(bounds, border_offset);
     Ok(placement)
 }

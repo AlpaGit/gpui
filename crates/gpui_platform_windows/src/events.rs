@@ -1,4 +1,4 @@
-use std::{cell::Cell, rc::Rc, sync::atomic::Ordering};
+use std::{cell::Cell, rc::Rc, sync::atomic::Ordering, time::Instant};
 
 use anyhow::Context as _;
 use gpui_util::ResultExt;
@@ -17,7 +17,8 @@ use windows::{
     core::PCWSTR,
 };
 
-#[cfg(feature = "d3d11")]
+use crate::graphics::GraphicsRendererExt as _;
+#[cfg(all(feature = "d3d11", not(feature = "wgpu")))]
 use crate::graphics::GraphicsSession;
 use crate::*;
 use gpui::*;
@@ -29,6 +30,9 @@ pub(crate) const WM_GPUI_FORCE_UPDATE_WINDOW: u32 = WM_GPUI_DOCK_MENU_ACTION + 1
 pub(crate) const WM_GPUI_KEYBOARD_LAYOUT_CHANGED: u32 = WM_GPUI_FORCE_UPDATE_WINDOW + 1;
 pub(crate) const WM_GPUI_GPU_DEVICE_LOST: u32 = WM_GPUI_KEYBOARD_LAYOUT_CHANGED + 1;
 pub(crate) const WM_GPUI_PRESENTABILITY_CHANGED: u32 = WM_GPUI_GPU_DEVICE_LOST + 1;
+/// Wakes the wgpu renderer's device recovery (`gpui_renderer_wgpu::pump_recovery`).
+#[cfg(feature = "wgpu")]
+pub(crate) const WM_GPUI_GPU_RECOVERY: u32 = WM_GPUI_PRESENTABILITY_CHANGED + 1;
 
 const SIZE_MOVE_LOOP_TIMER_ID: usize = 1;
 
@@ -87,6 +91,16 @@ impl WindowsWindowInner {
         lparam: LPARAM,
     ) -> LRESULT {
         let handled = match msg {
+            // BUBBLE: cette fenêtre reçoit le clic pour fermer la carte ou rendre
+            // le focus au jeu. Elle ne doit pas s'activer elle-même.
+            // SAFETY: le HWND reçu par sa procédure de fenêtre vit pendant ce message.
+            WM_MOUSEACTIVATE
+                if unsafe { GetWindowLongPtrW(handle, GWL_EXSTYLE) }
+                    & WS_EX_NOACTIVATE.0 as isize
+                    != 0 =>
+            {
+                Some(MA_NOACTIVATE as isize)
+            }
             // `DefWindowProc` answers `MA_NOACTIVATE` for a left click on `HTCAPTION`.
             // The activation is only triggered when `DefWindowProc` handles the following `WM_NCLBUTTONDOWN`.
             // The GPUI event is dispatched in between, so a click handler runs while `active_window` is still
@@ -97,10 +111,18 @@ impl WindowsWindowInner {
             WM_ACTIVATE => self.handle_activate_msg(wparam),
             WM_CREATE => self.handle_create_msg(handle),
             WM_MOVE => self.handle_move_msg(handle, lparam),
-            WM_SIZE => self.handle_size_msg(wparam, lparam),
+            // BUBBLE: + la fenêtre, que `handle_size_change` invalide.
+            WM_SIZE => self.handle_size_msg(handle, wparam, lparam),
             WM_GETMINMAXINFO => self.handle_get_min_max_info_msg(lparam),
-            WM_ENTERSIZEMOVE | WM_ENTERMENULOOP => self.handle_size_move_loop(handle),
-            WM_EXITSIZEMOVE | WM_EXITMENULOOP => self.handle_size_move_loop_exit(handle),
+            // BUBBLE: distingue déplacement pur, redimensionnement et menu système dans la
+            // boucle modale Win32 (`size_move.rs`).
+            WM_SYSCOMMAND => self.handle_sys_command_msg(wparam),
+            WM_ENTERSIZEMOVE => self.handle_enter_size_move(handle),
+            WM_EXITSIZEMOVE => self.handle_exit_size_move(handle),
+            WM_MOVING => self.handle_moving_msg(),
+            WM_SIZING => self.handle_sizing_msg(),
+            WM_ENTERMENULOOP => self.handle_enter_menu_loop(handle),
+            WM_EXITMENULOOP => self.handle_exit_menu_loop(handle),
             WM_TIMER => self.handle_timer_msg(handle, wparam),
             WM_NCCALCSIZE => self.handle_calc_client_size(handle, wparam, lparam),
             WM_DPICHANGED => self.handle_dpi_changed_msg(handle, wparam, lparam),
@@ -162,7 +184,7 @@ impl WindowsWindowInner {
             WM_GPUI_CURSOR_STYLE_CHANGED | WM_GPUI_FORCE_UPDATE_WINDOW => {
                 self.handle_gpui_events(handle, msg, wparam, lparam)
             }
-            #[cfg(feature = "d3d11")]
+            #[cfg(all(feature = "d3d11", not(feature = "wgpu")))]
             WM_GPUI_GPU_DEVICE_LOST => self.handle_gpui_events(handle, msg, wparam, lparam),
             _ => None,
         };
@@ -200,7 +222,13 @@ impl WindowsWindowInner {
                 )?);
             }
         }
-        if let Some(mut callback) = self.state.callbacks.moved.take() {
+        // BUBBLE: dans une boucle modale de déplacement ou redimensionnement, reporte `moved`
+        // (qui déclenche `Window::bounds_changed` -> `refresh()` + tous les `bounds_observers`)
+        // à `WM_EXITSIZEMOVE` au lieu de tout reconstruire à chaque pixel déplacé.
+        let mut size_move = self.state.size_move.get();
+        let notify_now = size_move.on_move();
+        self.state.size_move.set(size_move);
+        if notify_now && let Some(mut callback) = self.state.callbacks.moved.take() {
             callback();
             self.state.callbacks.moved.set(Some(callback));
         }
@@ -222,7 +250,12 @@ impl WindowsWindowInner {
         Some(0)
     }
 
-    fn handle_size_msg(self: &Rc<Self>, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
+    fn handle_size_msg(
+        self: &Rc<Self>,
+        handle: HWND,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> Option<isize> {
         // Minimizing and restoring both arrive as `WM_SIZE`; the deferred report
         // reads `IsIconic` at delivery, so one call covers both directions.
         self.report_visibility();
@@ -251,12 +284,13 @@ impl WindowsWindowInner {
             should_resize_renderer = true;
         }
 
-        self.handle_size_change(new_size, scale_factor, should_resize_renderer);
+        self.handle_size_change(handle, new_size, scale_factor, should_resize_renderer);
         Some(0)
     }
 
     fn handle_size_change(
         &self,
+        handle: HWND,
         device_size: Size<DevicePixels>,
         scale_factor: f32,
         should_resize_renderer: bool,
@@ -271,14 +305,36 @@ impl WindowsWindowInner {
             callback(new_logical_size, scale_factor);
             self.state.callbacks.resize.set(Some(callback));
         }
+        // BUBBLE: the wgpu renderer only notes the new size, and reconfigures its surface in the
+        // next draw. That draw happens as soon as the message queue is empty, instead of at the
+        // next vblank. Several queued size messages make a single draw (`WM_PAINT` comes after
+        // input).
+        #[cfg(feature = "wgpu")]
+        unsafe {
+            RedrawWindow(Some(handle), None, None, RDW_INVALIDATE)
+                .ok()
+                .log_err()
+        };
+        #[cfg(not(feature = "wgpu"))]
+        let _ = handle;
     }
 
-    fn handle_size_move_loop(&self, handle: HWND) -> Option<isize> {
+    // BUBBLE: enregistre l'indice `SC_MOVE` / `SC_SIZE` et laisse `DefWindowProcW` exécuter la
+    // commande système.
+    fn handle_sys_command_msg(&self, wparam: WPARAM) -> Option<isize> {
+        let mut size_move = self.state.size_move.get();
+        size_move.on_sys_command(wparam.0);
+        self.state.size_move.set(size_move);
+        None
+    }
+
+    fn start_size_move_timer(&self, handle: HWND) {
+        // SAFETY: `handle` est le HWND valide reçu par sa procédure de fenêtre.
         unsafe {
             let ret = SetTimer(
                 Some(handle),
                 SIZE_MOVE_LOOP_TIMER_ID,
-                USER_TIMER_MINIMUM,
+                SIZE_MOVE_LOOP_TIMER_MS,
                 None,
             );
             if ret == 0 {
@@ -288,29 +344,99 @@ impl WindowsWindowInner {
                 );
             }
         }
+    }
+
+    fn stop_size_move_timer(&self, handle: HWND) {
+        // SAFETY: `handle` est le HWND valide reçu par sa procédure de fenêtre.
+        unsafe {
+            KillTimer(Some(handle), SIZE_MOVE_LOOP_TIMER_ID).log_err();
+        }
+    }
+
+    fn handle_enter_size_move(&self, handle: HWND) -> Option<isize> {
+        let mut size_move = self.state.size_move.get();
+        size_move.on_enter_size_move();
+        self.state.size_move.set(size_move);
+        self.start_size_move_timer(handle);
         None
     }
 
-    fn handle_size_move_loop_exit(&self, handle: HWND) -> Option<isize> {
-        unsafe {
-            KillTimer(Some(handle), SIZE_MOVE_LOOP_TIMER_ID).log_err();
+    fn handle_exit_size_move(&self, handle: HWND) -> Option<isize> {
+        self.stop_size_move_timer(handle);
+        let mut size_move = self.state.size_move.get();
+        let notify_moved = size_move.on_exit_size_move();
+        self.state.size_move.set(size_move);
+        if notify_moved && let Some(mut callback) = self.state.callbacks.moved.take() {
+            callback();
+            self.state.callbacks.moved.set(Some(callback));
         }
         None
     }
 
+    fn handle_moving_msg(&self) -> Option<isize> {
+        let mut size_move = self.state.size_move.get();
+        size_move.on_moving();
+        self.state.size_move.set(size_move);
+        None
+    }
+
+    fn handle_sizing_msg(&self) -> Option<isize> {
+        let mut size_move = self.state.size_move.get();
+        size_move.on_sizing();
+        self.state.size_move.set(size_move);
+        None
+    }
+
+    fn handle_enter_menu_loop(&self, handle: HWND) -> Option<isize> {
+        let mut size_move = self.state.size_move.get();
+        size_move.on_enter_menu_loop();
+        self.state.size_move.set(size_move);
+        self.start_size_move_timer(handle);
+        None
+    }
+
+    fn handle_exit_menu_loop(&self, handle: HWND) -> Option<isize> {
+        self.stop_size_move_timer(handle);
+        let mut size_move = self.state.size_move.get();
+        size_move.on_exit_menu_loop();
+        self.state.size_move.set(size_move);
+        None
+    }
+
+    fn has_pending_moving_msg(handle: HWND) -> bool {
+        let mut msg = MSG::default();
+        // SAFETY: `handle` est le HWND valide reçu par sa procédure de fenêtre, et `PM_NOREMOVE`
+        // inspecte seulement la file sans retirer ni modifier de message.
+        unsafe { PeekMessageW(&mut msg, Some(handle), WM_MOVING, WM_MOVING, PM_NOREMOVE).as_bool() }
+    }
+
+    // BUBBLE: le minuteur de boucle modale ne peint pas à 100 Hz (l'invalidation `RedrawWindow`
+    // du fil vsync ou de `handle_size_change` génère déjà `WM_PAINT` à cadence vsync). Il draine
+    // `main_receiver` sur le budget d'une frame (16 ms) quand aucun `WM_MOVING` n'attend dans la
+    // file, ou s'arrête dès 2 ms si un `WM_MOVING` attend.
     fn handle_timer_msg(&self, handle: HWND, wparam: WPARAM) -> Option<isize> {
         if wparam.0 == SIZE_MOVE_LOOP_TIMER_ID {
-            let mut runnables = self.main_receiver.clone().try_iter();
-            while let Some(Ok(runnable)) = runnables.next() {
-                WindowsDispatcher::execute_runnable(runnable);
+            let now = Instant::now();
+            let size_move = self.state.size_move.get();
+            // Poignée partagée sans allocation (compteur `Arc` interne de `PriorityQueueReceiver`),
+            // nécessaire car `execute_runnable` peut réentrer dans la procédure de fenêtre.
+            let mut receiver = self.main_receiver.clone();
+            while now.elapsed() < size_move.task_budget(Self::has_pending_moving_msg(handle)) {
+                match receiver.try_pop() {
+                    Ok(Some(runnable)) => WindowsDispatcher::execute_runnable(runnable),
+                    Ok(None) | Err(_) => break,
+                }
             }
-            self.handle_paint_msg(handle)
+            Some(0)
         } else {
             None
         }
     }
 
     fn handle_paint_msg(&self, handle: HWND) -> Option<isize> {
+        // BUBBLE: continue à présenter à la cadence vsync même pendant un déplacement de fenêtre
+        // pour ne jamais figer les animations ni le chronomètre de combat ; seul `bounds_changed`
+        // reste reporté à `WM_EXITSIZEMOVE`.
         self.draw_window(handle, false)
     }
 
@@ -333,6 +459,9 @@ impl WindowsWindowInner {
 
     fn handle_destroy_msg(&self) -> Option<isize> {
         self.destroyed.set(true);
+        // BUBBLE: the renderer lets go of its surface while the HWND is still valid: closing by
+        // the title bar or Alt+F4 destroys the window before `Drop`.
+        self.state.renderer.borrow_mut().release_surface();
         // Windows also destroys owned windows when their owner is destroyed.
         self.unregister();
         let callback = { self.state.callbacks.close.take() };
@@ -407,6 +536,15 @@ impl WindowsWindowInner {
                 .hovered_status_change
                 .set(Some(callback));
         }
+        // BUBBLE: clear the hovered view even when Windows sends no final mouse move.
+        if let Some(mut input) = self.state.callbacks.input.take() {
+            input(PlatformInput::MouseExited(MouseExitEvent {
+                position: self.state.mouse_position.get(),
+                pressed_button: None,
+                modifiers: current_modifiers(),
+            }));
+            self.state.callbacks.input.set(Some(input));
+        }
 
         Some(0)
     }
@@ -436,6 +574,8 @@ impl WindowsWindowInner {
                     keystroke,
                     is_held: lparam.0 & (0x1 << 30) > 0,
                     prefer_character_input,
+                    // BUBBLE: le code de scan donne la position avant traduction du clavier.
+                    number_row: gpui::number_row::from_windows_lparam(lparam.0),
                 })
             },
         ) else {
@@ -919,7 +1059,7 @@ impl WindowsWindowInner {
                 // SetWindowPos may not send WM_SIZE for maximized windows in some cases,
                 // so we manually update the size to ensure proper rendering
                 let device_size = size(DevicePixels(width), DevicePixels(height));
-                self.handle_size_change(device_size, new_scale_factor, true);
+                self.handle_size_change(handle, device_size, new_scale_factor, true);
             }
         } else {
             // For non-maximized windows, use the suggested RECT from the system
@@ -1187,7 +1327,10 @@ impl WindowsWindowInner {
             Some(HCURSOR(lparam.0 as _))
         });
 
-        if had_cursor != self.state.current_cursor.get().is_some() {
+        // BUBBLE: eligibility can change under a stationary pointer.
+        if had_cursor != self.state.current_cursor.get().is_some()
+            || self.state.hovered.get() && self.state.cursor_visible.load(Ordering::Relaxed)
+        {
             unsafe { SetCursor(self.state.current_cursor.get()) };
         }
 
@@ -1339,13 +1482,13 @@ impl WindowsWindowInner {
         match message {
             WM_GPUI_CURSOR_STYLE_CHANGED => self.handle_cursor_changed(lparam),
             WM_GPUI_FORCE_UPDATE_WINDOW => self.draw_window(handle, true),
-            #[cfg(feature = "d3d11")]
+            #[cfg(all(feature = "d3d11", not(feature = "wgpu")))]
             WM_GPUI_GPU_DEVICE_LOST => self.handle_device_lost(lparam),
             _ => unreachable!(),
         }
     }
 
-    #[cfg(feature = "d3d11")]
+    #[cfg(all(feature = "d3d11", not(feature = "wgpu")))]
     fn handle_device_lost(&self, lparam: LPARAM) -> Option<isize> {
         if lparam.0 == 0 {
             return None;
@@ -1405,12 +1548,19 @@ impl WindowsWindowInner {
             // will rebuild the scene with fresh atlas textures.
             self.state.renderer.borrow_mut().mark_drawable();
         }
+        // BUBBLE: the wgpu renderer follows the device in service before the frame is requested.
+        // Once a lost device is replaced, it rebuilds its resources here and the frame is drawn
+        // in full (its atlas is empty), so an idle window recovers on its own. A frame skipped
+        // by a surface incident (image refused, surface to reconfigure or recreate) is presented
+        // again without redrawing the interface.
+        let frame = self.state.renderer.borrow_mut().begin_frame();
+        let force_render = force_render || frame.rebuilt;
         let (signal_at, signal_source) = self.state.frame_signal.take().map_or(
             (None, FrameRequestSource::NativeCallback),
             |(at, source)| (Some(at), source),
         );
         request_frame(RequestFrameOptions {
-            require_presentation: false,
+            require_presentation: frame.present_due,
             force_render,
             signal_at,
             signal_source,
