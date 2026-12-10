@@ -38,6 +38,8 @@ foreign-types.workspace = true
 futures.workspace = true
 gpui_apple.workspace = true
 gpui_util.workspace = true
+# BUBBLE: les fenêtres dessinent par wgpu (Metal), comme Windows : `src/wgpu_renderer.rs`.
+gpui_wgpu.workspace = true
 image.workspace = true
 itertools.workspace = true
 log.workspace = true

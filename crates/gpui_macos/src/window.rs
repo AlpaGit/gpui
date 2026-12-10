@@ -1109,7 +1109,10 @@ impl MacWindow {
             let native_view: *mut AnyObject = msg_send![native_view, initWithFrame: content_bounds];
             assert!(!native_view.is_null());
 
-            let metal_frames = MetalFrameSource::is_available().then(Rc::<MetalFrames>::default);
+            // BUBBLE: wgpu prend son image par `nextDrawable` ; le drawable qu'un
+            // `CAMetalDisplayLink` fournit ne peut pas lui être donné. Le `CVDisplayLink`
+            // cadence donc les fenêtres sur toutes les versions de macOS.
+            let metal_frames: Option<Rc<MetalFrames>> = None;
             let state = Rc::new(Mutex::new(MacWindowState {
                 handle,
                 foreground_executor,
@@ -2172,7 +2175,7 @@ impl PlatformWindow for MacWindow {
     }
 
     fn gpu_specs(&self) -> Option<gpui::GpuSpecs> {
-        None
+        self.0.lock().renderer.gpu_specs()
     }
 
     fn update_ime_position(&self, _bounds: Bounds<Pixels>) {
@@ -3431,11 +3434,17 @@ extern "C" fn step(view: *mut c_void) {
             (None, FrameRequestSource::NativeCallback),
             |(at, source)| (Some(at), source),
         );
+        // BUBBLE: le renderer suit le device en service avant la demande de frame : après une
+        // perte, ses ressources refaites (atlas vide) imposent une frame complète ; une image
+        // sautée par un incident de la surface se présente de nouveau (comme Windows).
+        let force_render = lock.renderer.follow_device();
+        let require_presentation = lock.renderer.present_due();
         drop(lock);
         callback(RequestFrameOptions {
+            require_presentation,
+            force_render,
             signal_at,
             signal_source,
-            ..Default::default()
         });
         window_state.lock().request_frame_callback = Some(callback);
     }
