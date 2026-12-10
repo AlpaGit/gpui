@@ -30,6 +30,10 @@ and `docs/`. For what we merge, read [CONTRIBUTING.md](CONTRIBUTING.md).
   the foreground executor.
 - Don't make blocking OS calls on the foreground thread: XPC and notification
   services, modal dialogs, the credential store, and system font refreshes.
+- Run work on GPUI's executors, not on threads from `std::thread`. Work that
+  needs a thread of its own, such as blocking calls into a COM apartment, goes
+  on `BackgroundExecutor::scheduler_executor().dedicated().name(..).spawn(..)`,
+  which the test scheduler can drive.
 - When code must pick an implementation for every target, write one
   `cfg_select!` with a `_` arm for the rest, not a run of `#[cfg]` blocks
   closed by a hand-written `not(any(...))`. `cfg_select!` takes the first

@@ -48,6 +48,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 - gpui: Add `StatefulInteractiveElement::aria_disabled` to mark elements disabled in the accessibility tree. ([#321](https://github.com/zed-industries/gpui/pull/321))
 - gpui_platform: `current_headless_renderer` returns a Direct3D 11 renderer on Windows, so headless screenshot tests and GPU benchmarks run there with the same pipelines that draw windows. ([#282](https://github.com/zed-industries/gpui/pull/282))
 - gpui_platform_windows: Files can be dragged out of a window into other apps, as on macOS and Wayland. ([#316](https://github.com/zed-industries/gpui/pull/316))
+- gpui_scheduler: Add `dedicated()` to `BackgroundExecutor` and `LocalExecutor`, returning a `DedicatedBuilder` that names the thread dedicated work runs on: `executor.dedicated().name("worker").spawn(f)`. `Scheduler` implementations that create threads can override the new `Scheduler::spawn_dedicated_with` to honor the name. ([#352](https://github.com/zed-industries/gpui/pull/352))
 
 ### Changed
 
@@ -62,6 +63,8 @@ renames **Unreleased** to the version and date, and starts a new empty
 - gpui: `gpui::block_on` no longer deadlocks when called re-entrantly, by updating `pollster` to 1.0. ([#336](https://github.com/zed-industries/gpui/pull/336))
 - gpui: Cached views redraw when the rem size changes through `Window::set_rem_size` or `Window::with_rem_size`, instead of replaying output laid out with the old rem size. ([#345](https://github.com/zed-industries/gpui/pull/345))
 - gpui_platform_macos: `primary_display` returns `None` and windows open without a display when AppKit lists no screens, instead of panicking. ([#345](https://github.com/zed-industries/gpui/pull/345))
+- gpui_platform_windows: Looking up a font that isn't installed no longer blocks the UI thread for a forced refresh of the system font collection. Fonts installed while the app runs are still found. ([#352](https://github.com/zed-industries/gpui/pull/352))
+- gpui_platform_windows: Showing and dismissing system notifications no longer blocks the UI thread. Toasts are posted from a worker thread, as on macOS and Linux. ([#352](https://github.com/zed-industries/gpui/pull/352))
 - gpui_platform_linux: Wayland layer-shell windows keep explicitly requested dimensions and use compositor suggestions only for dimensions requested as zero.
 - gpui_platform_windows: A font's fallback families are found among the fonts added with `add_fonts` too, not only the system's, so a bundled fallback font such as an icon font is used. ([#312](https://github.com/zed-industries/gpui/pull/312))
 - gpui_platform_windows: `all_font_names` lists typographic family names too, such as `Segoe UI Variable`, which DirectWrite knows only as `Segoe UI Variable Text`, `Segoe UI Variable Display` and others. ([#312](https://github.com/zed-industries/gpui/pull/312))
