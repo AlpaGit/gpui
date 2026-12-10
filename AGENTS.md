@@ -89,3 +89,6 @@ and `docs/`. For what we merge, read [CONTRIBUTING.md](CONTRIBUTING.md).
 - The browser gallery in `crates/gpui_platform_web/examples/hello_web` has its own Cargo
   workspace and toolchain. Test it from that directory; root workspace tests
   do not build or run the gallery.
+- The gallery and `website/demos/counter` don't commit a `Cargo.lock`.
+  `script/sync-lockfile <dir>` derives one from the root lockfile, so update
+  only the root `Cargo.lock` when dependencies change.

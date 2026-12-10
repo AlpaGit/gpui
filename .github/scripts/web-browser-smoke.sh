@@ -4,6 +4,7 @@ set -euo pipefail
 workspace="$(pwd -P)"
 diagnostics="$workspace/target/ci-web"
 mkdir -p "$diagnostics"
+"$workspace/script/sync-lockfile" "$workspace/crates/gpui_platform_web/examples/hello_web"
 cd "$workspace/crates/gpui_platform_web/examples/hello_web"
 : "${CHROME_BINARY:?Set CHROME_BINARY to the Chromium executable path}"
 export CHROME_BINARY
