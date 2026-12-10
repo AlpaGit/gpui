@@ -9,7 +9,7 @@ use std::{mem::MaybeUninit, thread, time::Duration};
 
 use gpui::{
     PlatformDispatcher, Priority, PriorityQueueReceiver, PriorityQueueSender, RunnableVariant,
-    profiler,
+    run_background_runnable,
 };
 
 struct TimerAfter {
@@ -40,11 +40,8 @@ impl LinuxDispatcher {
                     .name(format!("Worker-{i}"))
                     .spawn(move || {
                         for runnable in receiver.iter() {
-                            let location = runnable.metadata().location;
-                            let spawned = runnable.metadata().spawned;
-                            profiler::update_running_task(spawned, location);
-                            runnable.run();
-                            profiler::save_task_timing();
+                            // BUBBLE: la file doit survivre à la panique d'un travail.
+                            run_background_runnable(runnable);
                         }
                     })
                     .unwrap()
@@ -75,11 +72,8 @@ impl LinuxDispatcher {
                                     calloop::timer::Timer::from_duration(timer.duration),
                                     move |_, _, _| {
                                         if let Some(runnable) = runnable.take() {
-                                            let location = runnable.metadata().location;
-                                            let spawned = runnable.metadata().spawned;
-                                            profiler::update_running_task(spawned, location);
-                                            runnable.run();
-                                            profiler::save_task_timing();
+                                            // BUBBLE: un travail ne doit pas faire tomber la file des minuteurs.
+                                            run_background_runnable(runnable);
                                         }
                                         TimeoutAction::Drop
                                     },

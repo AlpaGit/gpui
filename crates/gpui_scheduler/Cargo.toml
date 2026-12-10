@@ -33,6 +33,8 @@ async-task.workspace = true
 backtrace.workspace = true
 flume.workspace = true
 futures.workspace = true
+# BUBBLE: journal de secours des paniques de fond hors de l'application Bubble.
+log.workspace = true
 parking_lot.workspace = true
 rand.workspace = true
 web-time.workspace = true

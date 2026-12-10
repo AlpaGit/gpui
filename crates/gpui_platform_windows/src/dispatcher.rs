@@ -177,7 +177,8 @@ unsafe extern "system" fn run_work_callback(
     context: *mut c_void,
 ) {
     let runnable = unsafe { RunnableVariant::from_raw(NonNull::new_unchecked(context as *mut ())) };
-    WindowsDispatcher::execute_runnable(runnable);
+    // BUBBLE: la panique du travail ne doit pas traverser le rappel Windows.
+    gpui::run_background_runnable(runnable);
 }
 
 unsafe extern "system" fn run_timer_callback(
@@ -186,6 +187,61 @@ unsafe extern "system" fn run_timer_callback(
     timer: PTP_TIMER,
 ) {
     let runnable = unsafe { RunnableVariant::from_raw(NonNull::new_unchecked(context as *mut ())) };
-    WindowsDispatcher::execute_runnable(runnable);
+    // BUBBLE: le minuteur se ferme aussi après une panique du travail.
+    gpui::run_background_runnable(runnable);
     unsafe { CloseThreadpoolTimer(timer) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pool_and_timer_contain_background_panics() {
+        for timed in [false, true] {
+            let run = move |runnable| {
+                let (sender, _receiver) = gpui::PriorityQueueReceiver::new();
+                let dispatcher = WindowsDispatcher::new(sender, HWND::default(), 0);
+                if timed {
+                    dispatcher.dispatch_after(Duration::from_nanos(100), runnable);
+                } else {
+                    dispatcher.dispatch(runnable, Priority::Medium);
+                }
+            };
+            let spawn = |panic| {
+                async_task::Builder::new()
+                    .metadata(gpui::RunnableMeta::new_with_callers_location())
+                    .spawn(
+                        |_| async move {
+                            if panic {
+                                std::panic::panic_any("panique dans le pool Windows");
+                            }
+                            42
+                        },
+                        run,
+                    )
+            };
+            let (runnable, task) = spawn(true);
+            runnable.schedule();
+            assert_eq!(futures::executor::block_on(task.fallible()), None);
+            let (runnable, task) = spawn(false);
+            runnable.schedule();
+            assert_eq!(futures::executor::block_on(task.fallible()), Some(42));
+        }
+    }
+
+    #[test]
+    fn isolated_task_reports_an_error_to_its_awaiter() {
+        let (sender, _receiver) = gpui::PriorityQueueReceiver::new();
+        let executor = gpui::BackgroundExecutor::new(std::sync::Arc::new(WindowsDispatcher::new(
+            sender,
+            HWND::default(),
+            0,
+        )));
+        let task = executor.spawn_recoverable(
+            async { std::panic::panic_any("panique du travail isolé") },
+            || Err::<(), _>("travail interrompu"),
+        );
+        assert_eq!(futures::executor::block_on(task), Err("travail interrompu"));
+    }
 }

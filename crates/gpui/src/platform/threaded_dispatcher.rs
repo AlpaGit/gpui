@@ -137,11 +137,8 @@ impl ThreadedDispatcher {
                 .spawn(move || {
                     while let Ok(runnable) = receiver.pop() {
                         let _decrement = idle.decrement_on_drop();
-                        let location = runnable.metadata().location;
-                        let spawned = runnable.metadata().spawned;
-                        profiler::update_running_task(spawned, location);
-                        runnable.run();
-                        profiler::save_task_timing();
+                        // BUBBLE: la panique d'un travail ne fait pas perdre un fil du pool.
+                        crate::run_background_runnable(runnable);
                     }
                 })
                 .expect("failed to spawn threaded dispatcher worker");
@@ -185,11 +182,8 @@ impl ThreadedDispatcher {
 
                         {
                             let _decrement = idle.decrement_on_drop();
-                            let location = entry.runnable.metadata().location;
-                            let spawned = entry.runnable.metadata().spawned;
-                            profiler::update_running_task(spawned, location);
-                            entry.runnable.run();
-                            profiler::save_task_timing();
+                            // BUBBLE: le fil des minuteurs doit continuer après l'échec.
+                            crate::run_background_runnable(entry.runnable);
                         }
 
                         state = timers.state.lock();

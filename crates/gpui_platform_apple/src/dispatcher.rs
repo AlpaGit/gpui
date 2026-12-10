@@ -44,7 +44,7 @@ impl PlatformDispatcher for AppleDispatcher {
 
         unsafe {
             DispatchQueue::global_queue(GlobalQueueIdentifier::Priority(queue_priority))
-                .exec_async_f(context, trampoline);
+                .exec_async_f(context, background_trampoline);
         }
     }
 
@@ -62,7 +62,7 @@ impl PlatformDispatcher for AppleDispatcher {
         ));
         let when = DispatchTime::NOW.time(duration.as_nanos() as i64);
         unsafe {
-            DispatchQueue::exec_after_f(when, &queue, context, trampoline);
+            DispatchQueue::exec_after_f(when, &queue, context, background_trampoline);
         }
     }
 
@@ -198,4 +198,13 @@ extern "C" fn trampoline(context: *mut c_void) {
     gpui::profiler::update_running_task(spawned, location);
     runnable.run();
     gpui::profiler::save_task_timing();
+}
+
+// BUBBLE: libdispatch ne doit jamais recevoir une panique d'une tâche de fond.
+extern "C" fn background_trampoline(context: *mut c_void) {
+    // SAFETY: seul un RunnableVariant consommé par into_raw est transmis à libdispatch,
+    // qui appelle ce rappel une fois. Le pointeur est non nul et du type d'origine.
+    let runnable =
+        unsafe { RunnableVariant::from_raw(NonNull::new_unchecked(context.cast::<()>())) };
+    gpui::run_background_runnable(runnable);
 }
