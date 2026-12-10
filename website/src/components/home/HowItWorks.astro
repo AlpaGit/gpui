@@ -37,6 +37,17 @@ cx.set_menus([Menu::new("Editor").items([
 ])]);
 cx.on_action(|_: &Quit, cx| cx.quit());`;
 
+const a11yRust = `div()
+    .id("reset")
+    .role(Role::Button)
+    .aria_label("Reset counter")
+    .tab_stop(true)
+    .on_click(cx.listener(|this, _event, _window, cx| {
+        this.count = 0;
+        cx.notify();
+    }))
+    .child("Reset")`;
+
 const layoutRust = `div()
     .flex()
     .gap_3()
@@ -64,7 +75,7 @@ const layoutCss = `.card {
       id="features-title"
       class="text-3xl leading-tight tracking-tight sm:text-[2rem]"
     >
-      If you're familiar with React & Tailwind,{" "}
+      If you've used React & Tailwind,{" "}
       <span class="inline-block max-w-full">GPUI will feel familiar.</span>
     </h2>
   </ContentWidth>
@@ -126,6 +137,24 @@ const layoutCss = `.card {
       </ContentWidth>
       <CodePanel>
         <CodeExample code={platformRust} />
+      </CodePanel>
+    </li>
+    <li>
+      <ContentWidth class="space-y-2 pt-6 sm:pt-12">
+        <Eyebrow>Accessibility</Eyebrow>
+        <h3 class="text-xl">Speak to screen readers natively</h3>
+        <p class="text-neutral-700 dark:text-neutral-300">
+          Give an element a role, a label, and its state, and GPUI reports it to
+          the operating system through AccessKit. VoiceOver, Narrator, and Orca
+          can announce your controls, and activating one runs the same handler as
+          a click.
+        </p>
+        <TextLink href="/docs/app/accessibility/"
+          >Roles, labels, and actions &rarr;</TextLink
+        >
+      </ContentWidth>
+      <CodePanel>
+        <CodeExample code={a11yRust} />
       </CodePanel>
     </li>
   </ul>
