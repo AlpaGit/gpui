@@ -10,7 +10,7 @@ use dispatch2::DispatchQueue;
 use gpui::{
     AnyWindowHandle, BackgroundExecutor, Bounds, Capslock, CursorStyle, ExternalDragPayload,
     ExternalPaths, FileDropEvent, ForegroundExecutor, FrameRequestSource, KeyDownEvent,
-    KeybindingKeystroke, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent,
+    KeybindingKeystroke, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, Pixels, PlatformAtlas, PlatformDisplay, PlatformFrameSignal,
     PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton, PromptLevel,
     RequestFrameOptions, SharedString, Size, SystemWindowTab, WindowAppearance,
@@ -1222,7 +1222,7 @@ impl MacWindow {
                         .as_ref()
                         .is_none_or(|titlebar| titlebar.appears_transparent),
                     previous_modifiers_changed_event: None,
-                    keystroke_for_do_command: None,
+                    key_down_for_do_command: None,
                     do_command_handled: None,
                     external_files_dragged: false,
                     first_mouse: false,
