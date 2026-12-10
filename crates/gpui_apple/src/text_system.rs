@@ -33,10 +33,10 @@ use font_kit::{
     sources::mem::MemSource,
 };
 use gpui::{
-    Bounds, DevicePixels, Font, FontFallbacks, FontFeatures, FontId, FontMetrics, FontRun,
-    FontStyle, FontWeight, GlyphId, LineLayout, Pixels, PlatformTextSystem, RenderGlyphParams,
-    Result, SUBPIXEL_VARIANTS_X, ShapedGlyph, ShapedRun, SharedString, Size, TextRenderingMode,
-    point, px, size, swap_rgba_pa_to_bgra,
+    Bounds, DevicePixels, Font, FontData, FontFallbacks, FontFeatures, FontId, FontMetrics,
+    FontRun, FontStyle, FontWeight, GlyphId, LineLayout, Pixels, PlatformTextSystem,
+    RenderGlyphParams, Result, SUBPIXEL_VARIANTS_X, ShapedGlyph, ShapedRun, SharedString, Size,
+    TextRenderingMode, point, px, size, swap_rgba_pa_to_bgra,
 };
 use parking_lot::{RwLock, RwLockUpgradableReadGuard};
 use pathfinder_geometry::{
@@ -181,6 +181,18 @@ impl PlatformTextSystem for AppleTextSystem {
 
     fn font_metrics(&self, font_id: FontId) -> FontMetrics {
         font_kit_metrics_to_metrics(self.0.read().fonts[font_id.0].metrics())
+    }
+
+    /// BUBBLE: octets d'une police ajoutée par `add_fonts` (celles du jeu), sans copie : le jeu
+    /// rend lui-même ses textes à contour et à ombre. font-kit ne lit pas le fichier d'une police
+    /// du système, et une collection (`ttcf`) ne dit pas laquelle de ses faces est la bonne :
+    /// `None`, GPUI peint alors ces glyphes.
+    fn font_data(&self, font_id: FontId) -> Option<FontData> {
+        let bytes = self.0.read().fonts.get(font_id.0)?.copy_font_data()?;
+        if bytes.starts_with(b"ttcf") {
+            return None;
+        }
+        Some(FontData { bytes, index: 0 })
     }
 
     fn typographic_bounds(&self, font_id: FontId, glyph_id: GlyphId) -> Result<Bounds<f32>> {
