@@ -76,7 +76,11 @@ and `docs/`. For what we merge, read [CONTRIBUTING.md](CONTRIBUTING.md).
   `cfg(feature = "test-support")`: applications may compile `test-support` into
   production builds. Gate test-only helpers with
   `cfg(any(test, feature = "test-support"))`.
-- Never assert wall-clock durations in tests. Use the test scheduler's clock.
+- Never assert wall-clock durations in tests, and never sleep in a test to wait
+  for, order or make time pass for other work. Wait on a channel, barrier or
+  task, and advance the test scheduler's clock. Sleep only when real elapsed
+  time is the behavior under test, such as a timeout or a profiler measuring a
+  slow poll, and then assert only lower bounds, which a sleep always meets.
 - Keep performance benchmarks on `bench-support`, not `test-support`. The
   deterministic test scheduler is not representative of the platform executor.
 - The `gpui-test` and `gpui-bench` skills serve both work in this repository
