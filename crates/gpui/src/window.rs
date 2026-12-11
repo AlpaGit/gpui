@@ -1102,6 +1102,8 @@ pub(crate) struct PrepaintStateIndex {
     dispatch_tree_index: usize,
     accessed_element_states_index: usize,
     line_layout_index: LineLayoutIndex,
+    /// BUBBLE: layout node requests (`TaffyLayoutEngine::request_index`).
+    layout_request_index: usize,
 }
 
 #[derive(Clone, Default)]
@@ -5215,10 +5217,18 @@ impl Window {
             dispatch_tree_index: self.next_frame.dispatch_tree.len(),
             accessed_element_states_index: self.next_frame.accessed_element_states.len(),
             line_layout_index: self.text_system.layout_index(),
+            layout_request_index: self
+                .layout_engine
+                .as_ref()
+                .map_or(0, |engine| engine.request_index()),
         }
     }
 
     pub(crate) fn reuse_prepaint(&mut self, range: Range<PrepaintStateIndex>) {
+        // BUBBLE: the reused subtree's layout nodes stay requested, with their caches.
+        if let Some(engine) = self.layout_engine.as_mut() {
+            engine.reuse_requests(range.start.layout_request_index..range.end.layout_request_index);
+        }
         self.next_frame.hitboxes.extend(
             self.rendered_frame.hitboxes[range.start.hitboxes_index..range.end.hitboxes_index]
                 .iter()
@@ -5747,6 +5757,9 @@ impl Window {
                 .accessed_element_states
                 .truncate(index.accessed_element_states_index);
             self.text_system.truncate_layouts(index.line_layout_index);
+            if let Some(engine) = self.layout_engine.as_mut() {
+                engine.truncate_requests(index.layout_request_index);
+            }
         }
         result
     }

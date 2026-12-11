@@ -185,6 +185,14 @@ struct LayoutCache {
     frame: u64,
     /// Scale factor Taffy's cached device-pixel styles and measurements were computed at.
     scale_factor: Option<f32>,
+    /// BUBBLE: every node request of this frame, as its scope and ordinal, in request order.
+    /// A cached view whose prepaint is reused (`Window::reuse_prepaint`) requests nothing, so
+    /// the range of `previous_requests` its last layout made is replayed instead: its nodes
+    /// stay requested and keep their measures and Taffy's cached layouts, instead of being
+    /// evicted and laid out from scratch the next time the view is drawn again.
+    requests: Vec<(PathHash, usize)>,
+    /// The requests of the last frame, read by `reuse_requests`.
+    previous_requests: Vec<(PathHash, usize)>,
 }
 
 fn node_key(id: NodeId) -> DefaultKey {
@@ -252,6 +260,10 @@ impl TaffyLayoutEngine {
     pub fn clear(&mut self) {
         self.cache
             .evict_unrequested(&mut self.taffy, &mut self.contexts);
+        // Both buffers keep their capacity: no allocation on steady-state frames.
+        let cache = &mut self.cache;
+        std::mem::swap(&mut cache.previous_requests, &mut cache.requests);
+        cache.requests.clear();
         self.absolute_layout_bounds.clear();
         self.absolute_outer_origins.clear();
         // BUBBLE: identifiers are reused next frame.
@@ -413,9 +425,11 @@ impl TaffyLayoutEngine {
         let cache = &mut self.cache;
 
         let frame = cache.frame;
+        let scope_key = scope;
         let scope = cache.scopes.entry(scope).or_default();
         let ordinal = scope.requested;
         scope.requested += 1;
+        cache.requests.push((scope_key, ordinal));
         let id = if let Some(&id) = scope.nodes.get(ordinal) {
             let node = &mut cache.nodes[node_key(id)];
             debug_assert_ne!(
@@ -468,6 +482,40 @@ impl TaffyLayoutEngine {
 
         cache.nodes[node_key(id)].frame = frame;
         id
+    }
+
+    /// BUBBLE: how many node requests this frame has made so far (`Window::prepaint_index`).
+    pub(crate) fn request_index(&self) -> usize {
+        self.cache.requests.len()
+    }
+
+    /// BUBBLE: requests again, for this frame, the nodes the last frame requested in `range`
+    /// (`Window::reuse_prepaint`): a cached view drawn from its previous frame keeps its layout
+    /// nodes, their measures and Taffy's cached layouts. A range from before
+    /// `clear_layout_cache` names nothing anymore and is ignored.
+    pub(crate) fn reuse_requests(&mut self, range: Range<usize>) {
+        let cache = &mut self.cache;
+        let Some(requests) = cache.previous_requests.get(range) else {
+            return;
+        };
+        for &(scope_key, ordinal) in requests {
+            let Some(scope) = cache.scopes.get_mut(&scope_key) else {
+                continue;
+            };
+            let Some(&id) = scope.nodes.get(ordinal) else {
+                continue;
+            };
+            scope.requested = scope.requested.max(ordinal + 1);
+            if let Some(node) = cache.nodes.get_mut(node_key(id)) {
+                node.frame = cache.frame;
+            }
+            cache.requests.push((scope_key, ordinal));
+        }
+    }
+
+    /// BUBBLE: forgets the requests made after `index` (`Window::transact` rolled them back).
+    pub(crate) fn truncate_requests(&mut self, index: usize) {
+        self.cache.requests.truncate(index);
     }
 
     /// Treats any `auto` dimension of the given node's style as filling `size`.
@@ -1737,6 +1785,58 @@ mod tests {
             _: &mut App,
         ) {
         }
+    }
+
+    struct CountedLeaves(Rc<Cell<usize>>);
+
+    impl Render for CountedLeaves {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .flex()
+                .child(MeasuredLeaf::with_counter(
+                    size(px(10.), px(10.)),
+                    self.0.clone(),
+                ))
+                .child(MeasuredLeaf::with_counter(
+                    size(px(20.), px(10.)),
+                    self.0.clone(),
+                ))
+        }
+    }
+
+    struct CachedLeaves(crate::Entity<CountedLeaves>);
+
+    impl Render for CachedLeaves {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(
+                self.0
+                    .clone()
+                    .cached(crate::StyleRefinement::default().size_full()),
+            )
+        }
+    }
+
+    #[crate::test]
+    fn a_cached_view_drawn_again_keeps_its_measured_layouts(cx: &mut TestAppContext) {
+        let measurements = Rc::new(Cell::new(0));
+        let leaves = cx.new(|_| CountedLeaves(measurements.clone()));
+        let holder = leaves.clone();
+        let window = AnyWindowHandle::from(
+            cx.open_window(size(px(800.), px(600.)), move |_, _| CachedLeaves(holder)),
+        );
+        let draw = |cx: &mut TestAppContext| {
+            cx.update_window(window, |_, window, cx| window.draw(cx).clear(cx))
+                .expect("window should remain open");
+        };
+        draw(cx);
+        draw(cx);
+        assert!(measurements.get() > 0);
+        measurements.set(0);
+        for _ in 0..3 {
+            leaves.update(cx, |_, cx| cx.notify());
+            draw(cx);
+        }
+        assert_eq!(measurements.get(), 0, "leaves measured again");
     }
 
     #[crate::test]
