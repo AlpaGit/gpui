@@ -7294,6 +7294,45 @@ impl Window {
             )
     }
 
+    /// BUBBLE: like [`Self::request_measured_layout_unsnapped`], keyed like
+    /// [`Self::request_keyed_measured_layout`]: while `key` equals the key the node was last
+    /// measured with, the sizes measured then are used without calling `measure` again, and the
+    /// node and its ancestors don't need to be laid out again. `key` must describe everything the
+    /// size depends on besides the known dimensions and available space.
+    ///
+    /// This method should only be called as part of the request_layout or prepaint phase of element drawing.
+    pub fn request_keyed_measured_layout_unsnapped<K, F>(
+        &mut self,
+        style: Style,
+        key: K,
+        measure: F,
+    ) -> LayoutId
+    where
+        K: PartialEq + 'static,
+        F: Fn(Size<Option<Pixels>>, Size<AvailableSpace>, &mut Window, &mut App) -> Size<Pixels>
+            + 'static,
+    {
+        self.invalidator.debug_assert_prepaint();
+
+        let rem_size = self.rem_size();
+        let scale_factor = self.scale_factor();
+        let scope = self.element_id_stack.hash();
+        self.layout_engine
+            .as_mut()
+            .unwrap()
+            .request_keyed_measure_unsnapped(
+                scope,
+                &style,
+                rem_size,
+                scale_factor,
+                key,
+                |key, previous| key == previous,
+                move |_, known_dimensions, available_space, _, window, cx| {
+                    measure(known_dimensions, available_space, window, cx)
+                },
+            )
+    }
+
     /// Compute the layout for the given id within the given available space.
     /// This method is called for its side effect, typically by the framework prior to painting.
     /// After calling it, you can request the bounds of the given layout node id or any descendant.

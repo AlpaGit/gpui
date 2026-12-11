@@ -1839,6 +1839,114 @@ mod tests {
         assert_eq!(measurements.get(), 0, "leaves measured again");
     }
 
+    /// A leaf measured by `request_keyed_measured_layout_unsnapped` at a fractional height,
+    /// recording how often it is measured and where it is laid out.
+    struct UnsnappedLeaf {
+        measurements: Rc<Cell<usize>>,
+        laid_out: Rc<Cell<Bounds<Pixels>>>,
+    }
+
+    impl Element for UnsnappedLeaf {
+        type RequestLayoutState = ();
+        type PrepaintState = ();
+
+        fn id(&self) -> Option<ElementId> {
+            None
+        }
+
+        fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+            None
+        }
+
+        fn request_layout(
+            &mut self,
+            _: Option<&GlobalElementId>,
+            _: Option<&InspectorElementId>,
+            window: &mut Window,
+            _: &mut App,
+        ) -> (LayoutId, ()) {
+            let measurements = self.measurements.clone();
+            let layout_id = window.request_keyed_measured_layout_unsnapped(
+                Style::default(),
+                1_u8,
+                move |_, _, _, _| {
+                    measurements.set(measurements.get() + 1);
+                    size(px(30.), px(10.2))
+                },
+            );
+            (layout_id, ())
+        }
+
+        fn prepaint(
+            &mut self,
+            _: Option<&GlobalElementId>,
+            _: Option<&InspectorElementId>,
+            bounds: Bounds<Pixels>,
+            _: &mut (),
+            _: &mut Window,
+            _: &mut App,
+        ) {
+            self.laid_out.set(bounds);
+        }
+
+        fn paint(
+            &mut self,
+            _: Option<&GlobalElementId>,
+            _: Option<&InspectorElementId>,
+            _: Bounds<Pixels>,
+            _: &mut (),
+            _: &mut (),
+            _: &mut Window,
+            _: &mut App,
+        ) {
+        }
+    }
+
+    #[crate::test]
+    fn a_keyed_unsnapped_leaf_keeps_its_measure_and_its_fraction(cx: &mut TestAppContext) {
+        let measurements = Rc::new(Cell::new(0));
+        let laid_out = Rc::new(Cell::new(Bounds::default()));
+        let (counter, bounds) = (measurements.clone(), laid_out.clone());
+        let frame = frame(move |_| {
+            div()
+                .flex()
+                .flex_col()
+                .items_start()
+                .child(UnsnappedLeaf {
+                    measurements: counter.clone(),
+                    laid_out: bounds.clone(),
+                })
+                .into_any_element()
+        });
+        let frames = Rc::new(vec![frame]);
+        let window = AnyWindowHandle::from(cx.open_window(size(px(800.), px(600.)), {
+            move |_, _| FrameView {
+                frame: Rc::new(Cell::new(0)),
+                frames,
+            }
+        }));
+        let draw = |cx: &mut TestAppContext| {
+            cx.update_window(window, |_, window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+            })
+            .expect("window should remain open");
+        };
+        // At the test window's scale factor of 2, a measure rounded up before layout would
+        // make the leaf 10.5 px tall (21 device pixels); unsnapped, its edges snap afterwards
+        // to the nearest device pixel: 10 px.
+        let unsnapped = |bounds: Bounds<Pixels>| (bounds.size.height.0 - 10.).abs() < 1e-3;
+        draw(cx);
+        assert!(measurements.get() > 0);
+        assert!(unsnapped(laid_out.get()), "{:?}", laid_out.get());
+        measurements.set(0);
+        for _ in 0..3 {
+            draw(cx);
+        }
+        assert_eq!(measurements.get(), 0, "leaf measured again");
+        assert!(unsnapped(laid_out.get()), "{:?}", laid_out.get());
+    }
+
     #[crate::test]
     fn stretched_root_style_is_restored_when_its_node_is_reused(cx: &mut TestAppContext) {
         // Elements without IDs are matched by request order, and children request first,
