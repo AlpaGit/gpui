@@ -65,13 +65,19 @@ const kCGImageAlphaOnly: u32 = 7;
 ///
 /// Loading the data as a single font would offer only a variable font's
 /// default instance and a collection's first font.
-fn fonts_in_data(bytes: Cow<'static, [u8]>) -> Result<Vec<Handle>> {
+///
+/// BUBBLE: each handle comes with its PostScript name and, when it is known, the index of its
+/// face in `bytes`, so that `font_data` can give the added file back: Core Text keeps the
+/// fonts as native handles, which hold no file.
+fn fonts_in_data(bytes: &Arc<Cow<'static, [u8]>>) -> Result<Vec<(Handle, String, Option<u32>)>> {
     unsafe extern "C" {
         fn CTFontManagerCreateFontDescriptorsFromData(
             data: core_foundation::data::CFDataRef,
         ) -> CFArrayRef;
     }
-    let data = core_foundation::data::CFData::from_arc(Arc::new(bytes));
+    let faces_in_collection = collection_face_count(bytes);
+    // BUBBLE: shared with the caller, which keeps the same bytes for `font_data`.
+    let data = core_foundation::data::CFData::from_arc(Arc::clone(bytes));
     // SAFETY: `data` is a valid CFData. The function follows the Create Rule,
     // so the returned array is owned here and wrapped exactly once.
     let descriptors = unsafe {
@@ -84,16 +90,46 @@ fn fonts_in_data(bytes: Cow<'static, [u8]>) -> Result<Vec<Handle>> {
     if descriptors.is_empty() {
         return Err(anyhow!("Font data contains no fonts."));
     }
+    // BUBBLE: the named instances of a variable font all live in face 0. Core Text lists the
+    // fonts of a collection in file order, one per face; a collection of variable fonts lists
+    // more descriptors than faces, and its faces are then left unknown rather than guessed.
+    let descriptor_count = usize::try_from(descriptors.len()).ok();
+    let face_index = |position: usize| match faces_in_collection {
+        None => Some(0),
+        Some(faces) if usize::try_from(faces).ok() == descriptor_count => {
+            u32::try_from(position).ok()
+        }
+        Some(_) => None,
+    };
     Ok(descriptors
         .iter()
-        .map(|descriptor| {
-            let font = core_text::font::new_from_descriptor(&descriptor, 16.0);
-            // SAFETY: `font` is a valid Core Text font that keeps its own
+        .enumerate()
+        .map(|(position, descriptor)| {
+            let native = core_text::font::new_from_descriptor(&descriptor, 16.0);
+            // SAFETY: `native` is a valid Core Text font that keeps its own
             // reference to the font data.
-            let font = unsafe { font_kit::loaders::core_text::Font::from_native_font(&font) };
-            Handle::from_native(&font)
+            let font = unsafe { font_kit::loaders::core_text::Font::from_native_font(&native) };
+            (
+                Handle::from_native(&font),
+                native.postscript_name(),
+                face_index(position),
+            )
         })
         .collect())
+}
+
+/// BUBBLE: number of faces of a font collection (`ttcf` header), `None` for a single font.
+fn collection_face_count(bytes: &[u8]) -> Option<u32> {
+    if !bytes.starts_with(b"ttcf") {
+        return None;
+    }
+    // A header too short to hold its count matches no descriptor list: faces stay unknown.
+    Some(
+        bytes
+            .get(8..12)
+            .and_then(|count| <[u8; 4]>::try_from(count).ok())
+            .map_or(0, u32::from_be_bytes),
+    )
 }
 
 /// Apple text system using CoreText for font shaping.
@@ -117,6 +153,12 @@ struct AppleTextSystemState {
     memory_source: MemSource,
     system_source: SystemSource,
     fonts: Vec<FontKitFont>,
+    /// BUBBLE: file of each font of `fonts` that `add_fonts` received (`font_data`), aligned on
+    /// `fonts`; `None` for a system font.
+    font_files: Vec<Option<FontData>>,
+    /// BUBBLE: file of each font that `add_fonts` received, by PostScript name, the name under
+    /// which a loaded font finds it.
+    added_font_files: FxHashMap<String, FontData>,
     font_selections: FxHashMap<Font, FontId>,
     font_ids_by_postscript_name: FxHashMap<String, FontId>,
     font_ids_by_font_key: FxHashMap<FontKey, SmallVec<[FontId; 4]>>,
@@ -137,6 +179,8 @@ impl AppleTextSystem {
             memory_source: MemSource::empty(),
             system_source: SystemSource::new(),
             fonts: Vec::new(),
+            font_files: Vec::new(),
+            added_font_files: FxHashMap::default(),
             font_selections: FxHashMap::default(),
             font_ids_by_postscript_name: FxHashMap::default(),
             font_ids_by_font_key: FxHashMap::default(),
@@ -237,20 +281,12 @@ impl PlatformTextSystem for AppleTextSystem {
     }
 
     /// BUBBLE: octets d'une police ajoutée par `add_fonts` (celles du jeu), sans copie : le jeu
-    /// rend lui-même ses textes à contour et à ombre. La police chargée ne les garde pas (ses
-    /// réglages la recréent depuis Core Text) : ils viennent de la source en mémoire, par le nom
-    /// PostScript. Une police du système n'y est pas : `None`, GPUI peint alors ses glyphes.
+    /// rend lui-même ses textes à contour et à ombre. Core Text garde ses polices en poignées
+    /// natives, sans fichier : `add_fonts` garde donc les octets qu'il partage avec Core Text,
+    /// rattachés à chaque police chargée sous le même nom PostScript. Une police du système n'en
+    /// a pas : `None`, GPUI peint alors ses glyphes.
     fn font_data(&self, font_id: FontId) -> Option<FontData> {
-        let state = self.0.read();
-        // Une chaîne par appel : le jeu demande chaque police une fois par scène, hors des frames.
-        let name = state.fonts.get(font_id.0)?.postscript_name()?;
-        match state.memory_source.select_by_postscript_name(&name).ok()? {
-            Handle::Memory { bytes, font_index } => Some(FontData {
-                bytes,
-                index: font_index,
-            }),
-            _ => None,
-        }
+        self.0.read().font_files.get(font_id.0)?.clone()
     }
 
     fn typographic_bounds(&self, font_id: FontId, glyph_id: GlyphId) -> Result<Bounds<f32>> {
@@ -333,11 +369,31 @@ fn font_smoothing_allowed_by_user() -> bool {
 impl AppleTextSystemState {
     fn add_fonts(&mut self, fonts: Vec<Cow<'static, [u8]>>) -> Result<()> {
         let mut handles = Vec::new();
+        // BUBBLE: the files of the fonts, recorded once all of them are added.
+        let mut files = Vec::new();
         for bytes in fonts {
-            handles.extend(fonts_in_data(bytes)?);
+            // BUBBLE: one allocation per file, the counter that Core Text and `font_data` share.
+            let bytes = Arc::new(bytes);
+            for (handle, postscript_name, face_index) in fonts_in_data(&bytes)? {
+                handles.push(handle);
+                if let Some(index) = face_index {
+                    let bytes: Arc<dyn AsRef<[u8]> + Send + Sync> =
+                        Arc::<Cow<'static, [u8]>>::clone(&bytes);
+                    files.push((postscript_name, FontData { bytes, index }));
+                }
+            }
         }
         self.memory_source.add_fonts(handles.into_iter())?;
+        self.added_font_files.extend(files);
         Ok(())
+    }
+
+    /// BUBBLE: records a newly loaded font, with the file `add_fonts` received for it if any.
+    fn push_font(&mut self, font: FontKitFont, postscript_name: &str) {
+        self.font_files
+            .push(self.added_font_files.get(postscript_name).cloned());
+        self.has_color_glyphs.push(has_color_glyphs(&font));
+        self.fonts.push(font);
     }
 
     fn load_family(
@@ -440,10 +496,9 @@ impl AppleTextSystemState {
             }
             let font_id = FontId(self.fonts.len());
             font_ids.push(font_id);
+            self.push_font(font, &postscript_name);
             self.font_ids_by_postscript_name
                 .insert(postscript_name, font_id);
-            self.has_color_glyphs.push(has_color_glyphs(&font));
-            self.fonts.push(font);
         }
         Ok(font_ids)
     }
@@ -464,12 +519,11 @@ impl AppleTextSystemState {
             *font_id
         } else {
             let font_id = FontId(self.fonts.len());
-            self.font_ids_by_postscript_name
-                .insert(postscript_name, font_id);
             let font =
                 font_kit::font::Font::from_core_graphics_font(requested_font.copy_to_CGFont());
-            self.has_color_glyphs.push(has_color_glyphs(&font));
-            self.fonts.push(font);
+            self.push_font(font, &postscript_name);
+            self.font_ids_by_postscript_name
+                .insert(postscript_name, font_id);
             font_id
         }
     }
@@ -939,6 +993,50 @@ mod tests {
         let state = fonts.0.read();
         assert!(!state.is_emoji(monochrome_id));
         assert!(state.is_emoji(color_id));
+    }
+
+    // BUBBLE: Bubble draws its outlined and shadowed text itself from the file of each added
+    // font; a font whose features reload it from Core Text keeps that file too.
+    #[test]
+    fn font_data_gives_back_the_added_file_without_copying_it() {
+        let lilex: &'static [u8] = include_bytes!("../../../assets/fonts/lilex/Lilex-Regular.ttf");
+        let variable: &'static [u8] = include_bytes!("../../gpui/test_fonts/GpuiTestVariable.ttf");
+        let fonts = AppleTextSystem::new();
+        fonts
+            .add_fonts(vec![
+                std::borrow::Cow::Borrowed(lilex),
+                std::borrow::Cow::Borrowed(variable),
+            ])
+            .unwrap();
+        let cases = [
+            (font("Lilex"), lilex),
+            (
+                gpui::Font {
+                    features: FontFeatures::disable_ligatures(),
+                    ..font("Lilex")
+                },
+                lilex,
+            ),
+            (
+                gpui::Font {
+                    weight: FontWeight::BOLD,
+                    ..font("GpuiTestVariable")
+                },
+                variable,
+            ),
+        ];
+        for (requested, file) in cases {
+            let font_id = fonts.font_id(&requested).unwrap();
+            let data = fonts
+                .font_data(font_id)
+                .expect("an added font has its file");
+            let bytes: &[u8] = (*data.bytes).as_ref();
+            assert_eq!((bytes.as_ptr(), bytes.len()), (file.as_ptr(), file.len()));
+            assert_eq!(data.index, 0);
+        }
+
+        let system = fonts.font_id(&font("Helvetica")).unwrap();
+        assert!(fonts.font_data(system).is_none());
     }
 
     #[test]
