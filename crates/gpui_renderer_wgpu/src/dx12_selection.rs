@@ -13,7 +13,7 @@
 //! événement réel qui les produise ; à corriger quand un poste les montre :
 //! - deux cartes de LUID différents et de même description (modèle, révision, mémoire, nom) ne
 //!   comptent que pour une ([`Candidate::same_card`]) : si la première est refusée, la seconde
-//!   n'est pas essayée en Direct3D 12 ; de même pour un faux WARP intégré listé avant le vrai ;
+//!   n'est pas essayée en Direct3D 12 ;
 //! - sans `IDXGIFactory6` (Windows 10 avant 1803), l'ordre est celui d'`EnumAdapters1`, qui
 //!   commence par la carte du bureau principal : l'intégrée d'un portable hybride peut passer
 //!   avant la discrète quand `ZED_DEVICE_ID` ne désigne rien.
@@ -117,8 +117,17 @@ impl Candidate {
     }
 }
 
-/// Ajoute `candidate` s'il n'est pas une carte déjà listée.
-fn push_distinct(candidates: &mut Vec<Candidate>, candidate: Candidate) {
+/// À l'entrée, `software` est le drapeau brut de DXGI. Le nom complète ensuite le classement.
+fn push_distinct(candidates: &mut Vec<Candidate>, mut candidate: Candidate) {
+    // Sans GPU matériel, DXGI peut aussi présenter WARP comme un GPU intégré.
+    // Comme wgpu-hal (dxgi::factory::should_keep_adapter), écarter cet alias avant
+    // le dédoublonnage, sinon son LUID introuvable masque celui du vrai WARP.
+    if candidate.vendor == 0x1414
+        && !candidate.software
+        && candidate.name.contains("Microsoft Basic Render Driver")
+    {
+        return;
+    }
     if let Some(first) = candidates.iter().find(|known| known.same_card(&candidate)) {
         log::info!(
             "Skipping DXGI twin adapter: {} (luid={:x}, same card as luid={:x})",
@@ -128,6 +137,7 @@ fn push_distinct(candidates: &mut Vec<Candidate>, candidate: Candidate) {
         );
         return;
     }
+    candidate.software = candidate.software || crate::is_software_adapter_name(&candidate.name);
     candidates.push(candidate);
 }
 
@@ -194,8 +204,7 @@ pub(crate) fn candidates(
         let name = String::from_utf16_lossy(&desc.Description[..length]);
         let luid = (u64::from(desc.AdapterLuid.HighPart.cast_unsigned()) << 32)
             | u64::from(desc.AdapterLuid.LowPart);
-        let software = desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0.cast_unsigned() != 0
-            || crate::is_software_adapter_name(&name);
+        let software = desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0.cast_unsigned() != 0;
         push_distinct(
             &mut candidates,
             Candidate {
@@ -357,6 +366,20 @@ mod tests {
         );
     }
 
+    // Windows 11 sans GPU matériel, session graphique VirtIO DOD. DXGI donne d'abord
+    // un alias sans drapeau logiciel, écarté par wgpu-hal dans `expose_adapter`.
+    #[test]
+    fn warp_keeps_the_luid_exposed_by_wgpu() {
+        let warp = |luid| card("Microsoft Basic Render Driver", luid, 0x008c, true);
+        let mut alias = warp(0x670f);
+        alias.software = false;
+        let mut list = Vec::new();
+        push_distinct(&mut list, alias);
+        push_distinct(&mut list, warp(0x67e8));
+        assert_eq!(list[0].luid, 0x67e8);
+        assert!(list[0].software);
+    }
+
     /// Same RTX 4070 SUPER reported under two LUIDs, and a single LUID reported twice.
     #[test]
     fn a_card_listed_twice_is_tried_once() {
@@ -377,6 +400,7 @@ mod tests {
             &mut list,
             card("Microsoft Basic Render Driver", 0x17cc5, 0x008c, true),
         );
+        assert_eq!(list[0].luid, 0x14efc);
         assert_eq!(
             names(&list),
             [
